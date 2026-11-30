@@ -110,6 +110,19 @@ REF_UNET_NAME = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
 # lose adaLN keys on pruned builds) — turbo is opt-in per request for now.
 REF_LORA_NAME = "minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors"
 
+# Pika H3 Flex adapters (Comfy-Org/MiniMax-H3, loras/): a 6-step
+# post-trained ALTERNATIVE to the Turbo LoRAs above — never stacked
+# with them (Comfy-Org's template warns the output breaks when
+# few-step LoRAs are layered onto Flex). The files are not in the
+# slim forks; the worker downloads them at boot when
+# config.SPEED_LORA == "flex" (storage.download_speed_lora).
+FLEX_LORA_NAME = "pika_h3_flex_fl2va_v1_bf16.safetensors"
+REF_FLEX_LORA_NAME = "pika_h3_flex_ref2va_v1_bf16.safetensors"
+# Flex's own schedule, from the official ComfyUI template: sampler
+# lcm plus these manual sigmas (7 values = 6 steps).
+FLEX_SIGMAS = "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
+FLEX_STEPS = 6
+
 # The official template runs the turbo branch at 8 steps. 4 was compared
 # side by side against 8 (2026-09-24, same seeds, T2V and I2V at 480p/5s):
 # same composition, motion and audio, slightly softer fur detail, ~40% less
@@ -178,20 +191,25 @@ def _shared_loaders(unet_name: str, video_vae: str = "fp16") -> dict[str, dict]:
 
 def _model_branch(
     nodes: dict,
-    turbo: bool,
+    speed_lora: str,
     lora_name: str,
+    flex_lora_name: str,
     extra_loras: list | None = None,
 ) -> list:
-    """Adds the Turbo LoRA node when `turbo`, then the caller's extra LoRAs
-    (up to three, as (name, strength) pairs) on top of it, and returns the
-    MODEL ref the scheduler and guider read from."""
+    """Adds the speed LoRA node when `speed_lora` is "turbo" or
+    "flex" (the two are alternatives — never stacked), then the
+    caller's extra LoRAs (up to three, as (name, strength) pairs)
+    on top of it, and returns the MODEL ref the scheduler and
+    guider read from."""
     model_ref = ["unet_loader", 0]
-    if turbo:
+    if speed_lora in ("turbo", "flex"):
         nodes["lora"] = {
             "class_type": "LoraLoaderModelOnly",
             "inputs": {
                 "model": model_ref,
-                "lora_name": lora_name,
+                "lora_name": (
+                    lora_name if speed_lora == "turbo" else flex_lora_name
+                ),
                 "strength_model": 1.0,
             },
         }
@@ -222,6 +240,7 @@ def _sampling_and_output(
     mute: bool,
     filename_prefix: str,
     attention: str | None = None,
+    flex: bool = False,
 ) -> dict:
     """Sampler chain + decode + mux, identical for fl2va and ref2va: both
     conditioning nodes output [positive, LATENT] and the official templates
@@ -240,17 +259,25 @@ def _sampling_and_output(
     }
     nodes["sampler_select"] = {
         "class_type": "KSamplerSelect",
-        "inputs": {"sampler_name": "res_multistep"},
+        "inputs": {"sampler_name": "lcm" if flex else "res_multistep"},
     }
-    nodes["scheduler"] = {
-        "class_type": "BasicScheduler",
-        "inputs": {
-            "model": model_ref,
-            "scheduler": scheduler,
-            "steps": steps,
-            "denoise": 1.0,
-        },
-    }
+    if flex:
+        # Flex runs on its own fixed sigma schedule: there is no
+        # steps input — the 7 sigma values ARE the 6 steps.
+        nodes["scheduler"] = {
+            "class_type": "ManualSigmas",
+            "inputs": {"sigmas": FLEX_SIGMAS},
+        }
+    else:
+        nodes["scheduler"] = {
+            "class_type": "BasicScheduler",
+            "inputs": {
+                "model": model_ref,
+                "scheduler": scheduler,
+                "steps": steps,
+                "denoise": 1.0,
+            },
+        }
     nodes["guider"] = {
         "class_type": "BasicGuider",
         "inputs": {
@@ -313,7 +340,7 @@ def build_workflow(
     height: int,
     seconds: float,
     seed: int,
-    turbo_mode: bool = True,
+    speed_lora: str = "turbo",
     steps: int | None = None,
     first_frame_name: str | None = None,
     last_frame_name: str | None = None,
@@ -330,7 +357,8 @@ def build_workflow(
     src/comfy_client.py) — NOT raw image bytes. Passing neither selects t2va;
     passing either or both selects fl2va, exactly as the official template's
     subgraph does by connection presence. `steps` overrides the branch
-    default (TURBO_STEPS/BASE_STEPS) when the caller wants a specific NFE.
+    default (FLEX_STEPS/TURBO_STEPS/BASE_STEPS, by `speed_lora`) when the
+    caller wants a specific NFE.
 
     Returns a plain dict of `{node_id: {"class_type": ..., "inputs": {...}}}`
     — the same shape POST /prompt expects as `{"prompt": <this>, ...}`. No
@@ -339,9 +367,14 @@ def build_workflow(
     length = frame_length(seconds)
 
     nodes = _shared_loaders(UNET_NAME, video_vae)
-    model_ref = _model_branch(nodes, turbo_mode, LORA_NAME, extra_loras)
+    model_ref = _model_branch(
+        nodes, speed_lora, LORA_NAME, FLEX_LORA_NAME, extra_loras
+    )
     if steps is None:
-        steps = TURBO_STEPS if turbo_mode else BASE_STEPS
+        steps = (
+            FLEX_STEPS if speed_lora == "flex"
+            else TURBO_STEPS if speed_lora == "turbo" else BASE_STEPS
+        )
 
     h3_inputs: dict = {
         "clip": ["clip_loader", 0],
@@ -371,7 +404,7 @@ def build_workflow(
 
     return _sampling_and_output(
         nodes, model_ref, "h3", seed, steps, "simple", mute, filename_prefix,
-        attention,
+        attention, flex=speed_lora == "flex",
     )
 
 
@@ -409,6 +442,7 @@ def build_r2v_workflow(
     ref_image_names: list[str],
     ref_video_names: list[str] | None = None,
     turbo: bool = False,
+    speed_lora: str | None = None,
     steps: int | None = None,
     ref_image_size: str = "match",
     scheduler: str = "simple",
@@ -435,10 +469,23 @@ def build_r2v_workflow(
     """
     length = frame_length(seconds)
 
+    # `speed_lora` names which few-step adapter to run ("turbo",
+    # "flex" or "off"); when the caller doesn't pass one, the
+    # long-standing per-request `turbo` flag decides between the
+    # Turbo LoRA and no speed LoRA, as before.
+    if speed_lora is None:
+        speed_lora = "turbo" if turbo else "off"
+
     nodes = _shared_loaders(REF_UNET_NAME, video_vae)
-    model_ref = _model_branch(nodes, turbo, REF_LORA_NAME)
+    model_ref = _model_branch(
+        nodes, speed_lora, REF_LORA_NAME, REF_FLEX_LORA_NAME
+    )
     if steps is None:
-        steps = R2V_TURBO_STEPS if turbo else R2V_BASE_STEPS
+        steps = (
+            FLEX_STEPS if speed_lora == "flex"
+            else R2V_TURBO_STEPS if speed_lora == "turbo"
+            else R2V_BASE_STEPS
+        )
 
     r2v_inputs: dict = {
         "clip": ["clip_loader", 0],
@@ -478,7 +525,7 @@ def build_r2v_workflow(
 
     return _sampling_and_output(
         nodes, model_ref, "h3", seed, steps, scheduler, mute, filename_prefix,
-        attention,
+        attention, flex=speed_lora == "flex",
     )
 
 

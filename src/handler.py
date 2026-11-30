@@ -33,7 +33,7 @@ from src.comfy_client import ComfyClient, ComfyError, new_client_id
 from src.errors import InferenceError, ValidationError, format_error
 from src.image import fetch_image, fetch_last_image, fetch_ref_images, fetch_ref_videos, preprocess_image
 from src.model_link import ModelLinkError, link_model_cache
-from src.storage import download_extra_loras, upload_video
+from src.storage import download_extra_loras, download_speed_lora, upload_video
 from src.validator import validate_input
 from src.workflow import OUTPUT_NODE_ID, VAE_VIDEO_FILES, build_r2v_workflow, build_workflow
 
@@ -72,6 +72,12 @@ def _boot_comfy_bg() -> None:
                     "Extra LoRA enabled: %s (default strength %.2f)",
                     _name, _default,
                 )
+
+        speed_lora_name = download_speed_lora(
+            os.path.join(config.COMFY_DIR, "models", "loras")
+        )
+        if speed_lora_name:
+            logger.info("Speed LoRA (Pika H3 Flex) enabled: %s", speed_lora_name)
 
         logger.info("Starting ComfyUI subprocess in %s", config.COMFY_DIR)
         comfy_args = [
@@ -229,13 +235,16 @@ def _run_job(job_id: str, params: dict) -> dict:
             ref_image_names=ref_names,
             ref_video_names=ref_video_names,
             turbo=params["turbo"],
+            speed_lora=(
+                config.SPEED_LORA if params["turbo"] else "off"
+            ),
             ref_image_size=params["ref_image_size"],
             scheduler=params["scheduler"],
             **common,
         )
     else:
         workflow = build_workflow(
-            turbo_mode=config.TURBO_MODE,
+            speed_lora=config.SPEED_LORA,
             first_frame_name=first_name,
             last_frame_name=last_name,
             extra_loras=[
@@ -286,7 +295,7 @@ def _run_job(job_id: str, params: dict) -> dict:
         "fps": params["fps"],
         "frames": params["num_frames"],
         "seed": seed,
-        "steps": workflow["scheduler"]["inputs"]["steps"],
+        "steps": _reported_steps(workflow),
         "cfg_scale": params["cfg_scale"],
         "width": params["width"],
         "height": params["height"],
@@ -317,6 +326,16 @@ def _run_job(job_id: str, params: dict) -> dict:
         "meta": meta,
         "timing": timings,
     }
+
+
+def _reported_steps(workflow: dict) -> int:
+    """Step count for the job meta. BasicScheduler carries it as an
+    input; the Flex branch's ManualSigmas node has no steps input —
+    there the sigma list length minus one IS the step count."""
+    inputs = workflow["scheduler"]["inputs"]
+    if "steps" in inputs:
+        return inputs["steps"]
+    return len(inputs["sigmas"].split(",")) - 1
 
 
 # -- Entry point ──────────────────────────────────────────────────────────────

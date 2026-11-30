@@ -163,6 +163,27 @@ def _download_lora_from_url(url: str, dest_dir: str) -> str:
     return name
 
 
+# Pika H3 Flex adapters live in the public Comfy-Org repo, outside
+# the Model Cache snapshot; fetched at boot only when the endpoint
+# runs SPEED_LORA=flex (one file per worker mode, ~2 GB each).
+_FLEX_LORA_URLS = {
+    "i2v": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/loras/pika_h3_flex_fl2va_v1_bf16.safetensors",
+    "r2v": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/loras/pika_h3_flex_ref2va_v1_bf16.safetensors",
+}
+
+
+def download_speed_lora(dest_dir: str) -> str | None:
+    """Fetch this worker mode's Pika H3 Flex adapter into dest_dir
+    (ComfyUI's models/loras) when config.SPEED_LORA == "flex".
+    Returns the local filename, or None when Flex is not the
+    configured speed LoRA. Like the extra LoRAs, a configured but
+    unfetchable file raises UploadError rather than silently
+    generating with the wrong adapter."""
+    if config.SPEED_LORA != "flex":
+        return None
+    return _download_lora_from_url(_FLEX_LORA_URLS[config.WORKER_MODE], dest_dir)
+
+
 def download_extra_loras(dest_dir: str) -> list:
     """Fetch every configured extra LoRA (config.EXTRA_LORAS /
     config.EXTRA_LORA_URLS) into dest_dir (ComfyUI's models/loras).

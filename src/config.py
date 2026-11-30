@@ -60,6 +60,24 @@ COMFY_DISABLE_COMPILER = _env_bool("COMFY_DISABLE_COMPILER", "0")
 # not exposed to clients; this is a deploy-time toggle, not a request field.
 TURBO_MODE = _env_bool("TURBO_MODE", "1")
 
+# Which speed LoRA to run: "turbo" (the baked-in few-step LoRA),
+# "flex" (Pika H3 Flex — 6 steps on its own manual sigma schedule
+# with the lcm sampler; the adapter files are NOT in the Model
+# Cache snapshot, the worker fetches them itself at boot, see
+# storage.download_speed_lora), or "off" (no speed LoRA, the base
+# checkpoint's own schedule). Deploy-time only, like TURBO_MODE.
+# When SPEED_LORA is unset, TURBO_MODE picks between turbo and
+# off, exactly as before.
+_SPEED_LORA_RAW = os.getenv("SPEED_LORA", "").strip().lower()
+if _SPEED_LORA_RAW in ("turbo", "flex", "off"):
+    SPEED_LORA = _SPEED_LORA_RAW
+elif _SPEED_LORA_RAW:
+    raise ValueError(
+        f"SPEED_LORA must be 'turbo', 'flex' or 'off', got {_SPEED_LORA_RAW!r}"
+    )
+else:
+    SPEED_LORA = "turbo" if TURBO_MODE else "off"
+
 # Which workflow this deployment serves. One image, two endpoints:
 #   i2v — T2V/I2V via fl2va (the original endpoint, Model field
 #         fkyyy/minimax-h3-comfy-slim)
@@ -113,7 +131,11 @@ def model_tag(turbo: bool | None = None) -> str:
     if WORKER_MODE == "r2v":
         parts.append("r2v")
         if turbo:
-            parts.append("turbo-8step")
+            parts.append(
+                "flex-6step" if SPEED_LORA == "flex" else "turbo-8step"
+            )
+    elif SPEED_LORA == "flex":
+        parts.append("flex-6step")
     elif TURBO_MODE:
         parts.append("turbo-8step")
     return "-".join(parts)
@@ -124,9 +146,15 @@ DEFAULT_WIDTH = int(os.getenv("DEFAULT_WIDTH", "960"))
 DEFAULT_HEIGHT = int(os.getenv("DEFAULT_HEIGHT", "544"))
 DEFAULT_FPS = 24
 DEFAULT_SECONDS = 5
-# 4 with the 8-step Turbo LoRA: compared against 8 on 2026-09-24 and judged
-# good enough for ~40% less time per clip (see workflow.TURBO_STEPS).
-DEFAULT_STEPS = int(os.getenv("DEFAULT_STEPS", "4" if TURBO_MODE else "20"))
+# 6 with the Flex LoRA (its manual sigma schedule is 6 steps), 4
+# with the 8-step Turbo LoRA (compared against 8 on 2026-09-24 and
+# judged good enough for ~40% less time per clip, see
+# workflow.TURBO_STEPS), 20 with no speed LoRA.
+DEFAULT_STEPS = int(os.getenv(
+    "DEFAULT_STEPS",
+    "6" if SPEED_LORA == "flex"
+    else "4" if SPEED_LORA == "turbo" else "20",
+))
 DEFAULT_CFG_SCALE = 1.0   # accepted for interface parity, NOT used
 DEFAULT_SEED = -1
 
