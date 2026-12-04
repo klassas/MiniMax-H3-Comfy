@@ -19,9 +19,14 @@ runtime dependency to ComfyUI's own bundled nodes: `MiniMaxH3ImageToVideo` is
 native as of ComfyUI 0.30.0, and everything else (UNETLoader, CLIPLoader,
 VAELoader, LoraLoaderModelOnly, RandomNoise, KSamplerSelect, BasicScheduler,
 BasicGuider, SamplerCustomAdvanced, VAEDecode, VAEDecodeAudio, CreateVideo,
-SaveVideo, LoadImage) ships with ComfyUI core. The one exception is opt-in:
+SaveVideo, LoadImage) ships with ComfyUI core. The exceptions are opt-in:
 `attention` adds AttentionBackendOverride, this repo's own custom node
-(comfy_nodes/, copied into ComfyUI by the Dockerfile).
+(comfy_nodes/, copied into ComfyUI by the Dockerfile); long-video chaining
+(build_chain_segment_workflow / build_stitch_workflow, at the bottom of
+this file) uses the ComfyUI-MiniMaxH3-PrefixStream node pack, and frame
+interpolation (add_interpolation) uses ComfyUI-Frame-Interpolation's
+RIFE VFI node — both packs are self-fetched at worker boot
+(src/node_packs.py), never on the legacy path.
 
 Node graph (cross-checked against ComfyUI's own source —
 comfy_extras/nodes_minimax_h3.py, nodes_video.py — not just the template):
@@ -198,9 +203,14 @@ def _model_branch(
 ) -> list:
     """Adds the speed LoRA node when `speed_lora` is "turbo" or
     "flex" (the two are alternatives — never stacked), then the
-    caller's extra LoRAs (up to three, as (name, strength) pairs)
-    on top of it, and returns the MODEL ref the scheduler and
-    guider read from."""
+    caller's extra LoRAs (as (name, strength) pairs) on top of it,
+    and returns the MODEL ref the scheduler and guider read from.
+
+    The extra chain is fed either by the three env-wired slots
+    (handler._EXTRA_LORA_NAMES) or — when a request carries `loras` —
+    by up to five per-request dynamic LoRAs in request order
+    (config.MAX_DYN_LORAS); the node ids run lora_extra,
+    lora_extra_2, ... either way."""
     model_ref = ["unet_loader", 0]
     if speed_lora in ("turbo", "flex"):
         nodes["lora"] = {
@@ -441,6 +451,7 @@ def build_r2v_workflow(
     seed: int,
     ref_image_names: list[str],
     ref_video_names: list[str] | None = None,
+    extra_loras: list | None = None,
     turbo: bool = False,
     speed_lora: str | None = None,
     steps: int | None = None,
@@ -478,7 +489,8 @@ def build_r2v_workflow(
 
     nodes = _shared_loaders(REF_UNET_NAME, video_vae)
     model_ref = _model_branch(
-        nodes, speed_lora, REF_LORA_NAME, REF_FLEX_LORA_NAME
+        nodes, speed_lora, REF_LORA_NAME, REF_FLEX_LORA_NAME,
+        extra_loras,
     )
     if steps is None:
         steps = (
@@ -532,3 +544,396 @@ def build_r2v_workflow(
 # The node whose output IS the job result — src/comfy_client.py looks this
 # key up in the /history response to find the saved file.
 OUTPUT_NODE_ID = "save_video"
+
+
+# -- Long-video chaining (PrefixStream) + frame interpolation (RIFE) ---------
+#
+# Chaining runs as N+1 ordinary prompts inside one job (the handler
+# drives them): one segment graph per long_segments entry, then one
+# stitch graph. Cross-prompt state is the previous segment's joint
+# AV latent, carried through the node pack's own file nodes —
+# MiniMaxSaveLatent writes it under ComfyUI's output/ dir with a
+# deterministic name ("<prefix>_<clip_index:05d>.safetensors") and
+# MiniMaxLoadLatent reads it back in the next segment's graph.
+#
+# A continuation segment's graph inserts the pack's Continuation
+# Config + Applier between MiniMaxH3ImageToVideo and the sampler
+# chain, following the pack's official example workflow
+# (examples/MiniMaxH3_PrefixStream_v1.0.json): the Applier takes the
+# post-LoRA model, the H3 node's conditioning and target latent, and
+# the loaded context latent; its outputs feed BasicScheduler (model),
+# BasicGuider (model + conditioning) and SamplerCustomAdvanced
+# (masked_latent). The Applier copies the context tail into the head
+# of the target latent and protects it with a native denoise mask;
+# the duplicated head is cut later, in the stitch graph, by
+# MiniMaxLongVideoStitcher (pixel/waveform space, with luminance
+# matching and audio crossfade).
+#
+# Node class names and input layouts below are from the pinned pack
+# commit (src/node_packs.py): MiniMaxPrefixCacheConfig takes
+# cache_mode + continuation_frames (a STRING on the frame grid);
+# MiniMaxPrefixCacheApplier returns (model, conditioning, session,
+# masked_latent); MiniMaxSaveLatent is an output node keyed by
+# filename_prefix + clip_index; MiniMaxLoadLatent takes latent_path
+# + clip_index; MiniMaxLongVideoStitcher takes trim_frames /
+# crossfade_frames / luminance_match / luminance_fade_frames /
+# crossfade_ms / fps plus prev/curr images+audio and returns
+# (stitched_images, stitched_audio, total_frames).
+
+PREFIX_CONFIG_NODE = "MiniMaxPrefixCacheConfig"
+PREFIX_APPLIER_NODE = "MiniMaxPrefixCacheApplier"
+PREFIX_SAVE_LATENT_NODE = "MiniMaxSaveLatent"
+PREFIX_LOAD_LATENT_NODE = "MiniMaxLoadLatent"
+PREFIX_STITCHER_NODE = "MiniMaxLongVideoStitcher"
+RIFE_NODE = "RIFE VFI"
+RIFE_DEFAULT_CKPT = "rife49.pth"
+
+# Continuation lengths the pack's Continuation Config offers — the
+# same 17k+5 frame grid as frame_length(), capped at the pack's max.
+CONTEXT_FRAME_GRID = (5, 22, 39, 56, 73, 90, 107, 124, 141, 158, 175, 192)
+# config.LONG_CHAIN_CACHE_MODE -> the Config node's combo strings.
+CACHE_MODE_NAMES = {
+    "native": "Native Masked AV (Recommended)",
+    "safe": "Safe Native (Fallback)",
+}
+
+
+def context_frames_for(segment_frames: int, configured: int) -> int:
+    """Largest continuation length (in frames) that fits a segment:
+    the biggest CONTEXT_FRAME_GRID value at or under `configured`
+    that is strictly shorter than the segment itself. 0 when even
+    the smallest grid value does not fit — a segment that short
+    cannot be continued into."""
+    best = 0
+    for value in CONTEXT_FRAME_GRID:
+        if value <= configured and value < segment_frames:
+            best = value
+    return best
+
+
+def _rife_node(frames_ref: list, ckpt_name: str) -> dict:
+    """The RIFE VFI node (ComfyUI-Frame-Interpolation, pinned commit)
+    at 2x. Every required input of the pinned version is spelled out
+    — ComfyUI's API validation rejects a graph that omits one. The
+    checkpoint file itself is downloaded by the node from the pack's
+    GitHub release on first use."""
+    return {
+        "class_type": RIFE_NODE,
+        "inputs": {
+            "ckpt_name": ckpt_name,
+            "frames": frames_ref,
+            "clear_cache_after_n_frames": 10,
+            "multiplier": 2,
+            "fast_mode": True,
+            "ensemble": True,
+            "scale_factor": 1.0,
+            "dtype": "float32",
+            "torch_compile": False,
+            "batch_size": 1,
+        },
+    }
+
+
+def add_interpolation(nodes: dict, ckpt_name: str = RIFE_DEFAULT_CKPT) -> dict:
+    """Insert RIFE 2x interpolation between VAEDecode and CreateVideo
+    in an already-built graph (single-job graphs and the stitch graph
+    share that tail shape), doubling CreateVideo's fps 24 -> 48.
+    RIFE emits 2N-1 frames for N input frames, so the duration is
+    unchanged. Audio is not touched: the decoded waveform muxes as-is
+    and stays in sync. Mutates and returns `nodes`."""
+    create_inputs = nodes["create_video"]["inputs"]
+    nodes["interpolate"] = _rife_node(create_inputs["images"], ckpt_name)
+    create_inputs["images"] = ["interpolate", 0]
+    create_inputs["fps"] = float(FPS * 2)
+    return nodes
+
+
+def _chain_sampling_and_output(
+    nodes: dict,
+    model_ref: list,
+    cond_ref: list,
+    latent_ref: list,
+    seed: int,
+    steps: int,
+    mute: bool,
+    filename_prefix: str,
+    flex: bool = False,
+) -> dict:
+    """Sampler chain + decode + mux for chain segment graphs. Mirrors
+    _sampling_and_output node for node, except the conditioning /
+    latent / model refs are parameters (a continuation segment reads
+    them from the Applier's outputs instead of the H3 node's) and the
+    attention patch is the caller's job — it must wrap the model
+    BEFORE the Applier sees it, not after."""
+    nodes["noise"] = {
+        "class_type": "RandomNoise",
+        "inputs": {"noise_seed": seed},
+    }
+    nodes["sampler_select"] = {
+        "class_type": "KSamplerSelect",
+        "inputs": {"sampler_name": "lcm" if flex else "res_multistep"},
+    }
+    if flex:
+        nodes["scheduler"] = {
+            "class_type": "ManualSigmas",
+            "inputs": {"sigmas": FLEX_SIGMAS},
+        }
+    else:
+        nodes["scheduler"] = {
+            "class_type": "BasicScheduler",
+            "inputs": {
+                "model": model_ref,
+                "scheduler": "simple",
+                "steps": steps,
+                "denoise": 1.0,
+            },
+        }
+    nodes["guider"] = {
+        "class_type": "BasicGuider",
+        "inputs": {"model": model_ref, "conditioning": cond_ref},
+    }
+    nodes["sampler"] = {
+        "class_type": "SamplerCustomAdvanced",
+        "inputs": {
+            "noise": ["noise", 0],
+            "guider": ["guider", 0],
+            "sampler": ["sampler_select", 0],
+            "sigmas": ["scheduler", 0],
+            "latent_image": latent_ref,
+        },
+    }
+    nodes["vae_decode"] = {
+        "class_type": "VAEDecode",
+        "inputs": {"samples": ["sampler", 0], "vae": ["vae_loader_video", 0]},
+    }
+    create_video_inputs: dict = {
+        "images": ["vae_decode", 0],
+        "fps": float(FPS),
+        "bit_depth": 8,
+    }
+    if not mute:
+        nodes["vae_decode_audio"] = {
+            "class_type": "VAEDecodeAudio",
+            "inputs": {"samples": ["sampler", 0], "vae": ["vae_loader_audio", 0]},
+        }
+        create_video_inputs["audio"] = ["vae_decode_audio", 0]
+    nodes["create_video"] = {"class_type": "CreateVideo", "inputs": create_video_inputs}
+    nodes["save_video"] = {
+        "class_type": "SaveVideo",
+        "inputs": {
+            "video": ["create_video", 0],
+            "filename_prefix": filename_prefix,
+            "format": "auto",
+        },
+    }
+    return nodes
+
+
+def build_chain_segment_workflow(
+    prompt: str,
+    width: int,
+    height: int,
+    seconds: float,
+    seed: int,
+    speed_lora: str = "turbo",
+    steps: int | None = None,
+    first_frame_name: str | None = None,
+    last_frame_name: str | None = None,
+    mute: bool = False,
+    filename_prefix: str = "minimax_h3/chain",
+    attention: str | None = None,
+    video_vae: str = "fp16",
+    extra_loras: list | None = None,
+    context_latent_prefix: str | None = None,
+    context_clip_index: int = 0,
+    protected_frames: int = 0,
+    cache_mode: str = "native",
+    save_latent_prefix: str | None = None,
+    save_latent_index: int = 0,
+) -> dict:
+    """Build one segment graph of a long-video chain.
+
+    The front half is build_workflow()'s graph unchanged (same
+    loaders, LoRA branch, keyframe handling). Two additions:
+
+    - When `context_latent_prefix` is set, this segment continues the
+      clip whose joint AV latent MiniMaxSaveLatent wrote under that
+      prefix at `context_clip_index`: MiniMaxLoadLatent +
+      MiniMaxPrefixCacheConfig + MiniMaxPrefixCacheApplier are wired
+      in and the sampler chain reads model/conditioning/latent from
+      the Applier. `protected_frames` is the overlap length (already
+      snapped to CONTEXT_FRAME_GRID by the caller via
+      context_frames_for). Keyframes are the caller's responsibility:
+      the Applier drops native keyframes inside the protected head,
+      so the handler only passes them for the first segment.
+    - When `save_latent_prefix` is set, a MiniMaxSaveLatent output
+      node stores this segment's sampler latent under that prefix at
+      `save_latent_index` for the next segment to continue from.
+    """
+    length = frame_length(seconds)
+
+    nodes = _shared_loaders(UNET_NAME, video_vae)
+    model_ref = _model_branch(
+        nodes, speed_lora, LORA_NAME, FLEX_LORA_NAME, extra_loras
+    )
+    if steps is None:
+        steps = (
+            FLEX_STEPS if speed_lora == "flex"
+            else TURBO_STEPS if speed_lora == "turbo" else BASE_STEPS
+        )
+
+    h3_inputs: dict = {
+        "clip": ["clip_loader", 0],
+        "vae": ["vae_loader_video", 0],
+        "prompt": prompt,
+        "width": width,
+        "height": height,
+        "length": length,
+    }
+    if first_frame_name:
+        nodes["load_first_frame"] = {
+            "class_type": "LoadImage",
+            "inputs": {"image": first_frame_name},
+        }
+        h3_inputs["first_frame"] = ["load_first_frame", 0]
+    if last_frame_name:
+        nodes["load_last_frame"] = {
+            "class_type": "LoadImage",
+            "inputs": {"image": last_frame_name},
+        }
+        h3_inputs["last_frame"] = ["load_last_frame", 0]
+    nodes["h3"] = {"class_type": "MiniMaxH3ImageToVideo", "inputs": h3_inputs}
+
+    # The attention patch wraps the model before the Applier (or the
+    # sampler chain) sees it — same net position as _sampling_and_output.
+    if attention:
+        nodes["attention"] = {
+            "class_type": "AttentionBackendOverride",
+            "inputs": {"model": model_ref, "backend": attention},
+        }
+        model_ref = ["attention", 0]
+
+    cond_ref = ["h3", 0]
+    latent_ref = ["h3", 1]
+    if context_latent_prefix:
+        nodes["continuation_config"] = {
+            "class_type": PREFIX_CONFIG_NODE,
+            "inputs": {
+                "cache_mode": CACHE_MODE_NAMES[cache_mode],
+                "continuation_frames": str(protected_frames),
+            },
+        }
+        nodes["load_context"] = {
+            "class_type": PREFIX_LOAD_LATENT_NODE,
+            "inputs": {
+                "latent_path": context_latent_prefix,
+                "clip_index": context_clip_index,
+            },
+        }
+        nodes["applier"] = {
+            "class_type": PREFIX_APPLIER_NODE,
+            "inputs": {
+                "model": model_ref,
+                "conditioning": ["h3", 0],
+                "cache_config": ["continuation_config", 0],
+                "context_latent": ["load_context", 0],
+                "target_latent": ["h3", 1],
+            },
+        }
+        model_ref = ["applier", 0]
+        cond_ref = ["applier", 1]
+        latent_ref = ["applier", 3]
+
+    _chain_sampling_and_output(
+        nodes, model_ref, cond_ref, latent_ref, seed, steps, mute,
+        filename_prefix, flex=speed_lora == "flex",
+    )
+
+    if save_latent_prefix:
+        nodes["save_latent"] = {
+            "class_type": PREFIX_SAVE_LATENT_NODE,
+            "inputs": {
+                "latent": ["sampler", 0],
+                "filename_prefix": save_latent_prefix,
+                "clip_index": save_latent_index,
+            },
+        }
+    return nodes
+
+
+def build_stitch_workflow(
+    segment_names: list[str],
+    protected_frames: list[int],
+    filename_prefix: str = "minimax_h3/output",
+    mute: bool = False,
+) -> dict:
+    """Build the final stitch graph of a long-video chain.
+
+    `segment_names` are the segment mp4s as uploaded back into
+    ComfyUI's input/ dir (the handler round-trips them through
+    /upload/image, the same route reference videos take, so LoadVideo
+    finds them by name). Each segment after the first goes through
+    MiniMaxLongVideoStitcher with trim_frames =
+    protected_frames[i] — the duplicated continuation head — plus
+    the pack's default seam handling (4-frame cosine crossfade,
+    luminance matching, 15 ms audio crossfade). The accumulated
+    result feeds CreateVideo -> SaveVideo under the node id
+    "save_video", so the handler's fetch_output works unchanged.
+
+    With mute=True no audio is wired at all (the segment files have
+    no audio track to read)."""
+    nodes: dict = {}
+    images_ref: list | None = None
+    audio_ref: list | None = None
+    for i, name in enumerate(segment_names):
+        nodes[f"load_seg_{i}"] = {
+            "class_type": "LoadVideo",
+            "inputs": {"file": name},
+        }
+        nodes[f"seg_comp_{i}"] = {
+            "class_type": "GetVideoComponents",
+            "inputs": {"video": [f"load_seg_{i}", 0]},
+        }
+        if i == 0:
+            images_ref = [f"seg_comp_{i}", 0]
+            if not mute:
+                audio_ref = [f"seg_comp_{i}", 1]
+            continue
+        stitch_inputs: dict = {
+            "trim_frames": protected_frames[i],
+            "crossfade_frames": 4,
+            "luminance_match": True,
+            "luminance_fade_frames": 16,
+            "crossfade_ms": 15.0,
+            "fps": float(FPS),
+            "prev_images": images_ref,
+            "curr_images": [f"seg_comp_{i}", 0],
+        }
+        if not mute:
+            stitch_inputs["prev_audio"] = audio_ref
+            stitch_inputs["curr_audio"] = [f"seg_comp_{i}", 1]
+        nodes[f"stitch_{i}"] = {
+            "class_type": PREFIX_STITCHER_NODE,
+            "inputs": stitch_inputs,
+        }
+        images_ref = [f"stitch_{i}", 0]
+        if not mute:
+            audio_ref = [f"stitch_{i}", 1]
+
+    create_video_inputs: dict = {
+        "images": images_ref,
+        "fps": float(FPS),
+        "bit_depth": 8,
+    }
+    if not mute:
+        create_video_inputs["audio"] = audio_ref
+    nodes["create_video"] = {"class_type": "CreateVideo", "inputs": create_video_inputs}
+    nodes["save_video"] = {
+        "class_type": "SaveVideo",
+        "inputs": {
+            "video": ["create_video", 0],
+            "filename_prefix": filename_prefix,
+            "format": "auto",
+        },
+    }
+    return nodes

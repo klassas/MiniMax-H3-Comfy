@@ -184,6 +184,51 @@ def download_speed_lora(dest_dir: str) -> str | None:
     return _download_lora_from_url(_FLEX_LORA_URLS[config.WORKER_MODE], dest_dir)
 
 
+def _dyn_lora_basename(entry: dict) -> str:
+    """Local filename a dynamic-LoRA entry caches under — the same
+    basename rule the fetch helpers below apply (URL path wins when
+    both sources are set, mirroring the env slots)."""
+    if entry.get("url"):
+        return os.path.basename(urllib.parse.urlparse(entry["url"]).path)
+    return os.path.basename(entry.get("key") or "")
+
+
+def download_dyn_loras(entries: list, loras_dir: str) -> list:
+    """Fetch per-request LoRAs (validator._normalize_loras entries)
+    into <loras_dir>/<config.DYN_LORA_SUBDIR>/ and return the ComfyUI
+    lora_name for each, in request order ("dyn_loras/<filename>").
+
+    The cache dir lives on the worker's disk, so files persist across
+    jobs on the same worker: an entry whose file is already cached
+    (same name, non-zero size) is reused without downloading. A
+    zero-byte leftover is dropped first so it is fetched again instead
+    of being mistaken for a cached file. A failed download raises
+    UploadError naming the entry's key/URL — silently generating
+    without a LoRA the caller explicitly asked for would hand back
+    the wrong video."""
+    dyn_dir = os.path.join(loras_dir, config.DYN_LORA_SUBDIR)
+    names = []
+    for entry in entries:
+        base = _dyn_lora_basename(entry)
+        dest = os.path.join(dyn_dir, base) if base else ""
+        if dest and os.path.exists(dest) and os.path.getsize(dest) == 0:
+            logger.warning("Dynamic LoRA cache file is empty, refetching: %s", dest)
+            os.remove(dest)
+        try:
+            if entry.get("url"):
+                name = _download_lora_from_url(entry["url"], dyn_dir)
+            else:
+                name = _download_one_lora(entry["key"], dyn_dir)
+        except UploadError as e:
+            which = entry.get("url") or entry.get("key")
+            raise UploadError(
+                f"Dynamic LoRA download failed for {which!r}: {e.message}",
+                hint=e.hint or "Check the LoRA key/URL is correct and reachable.",
+            )
+        names.append(f"{config.DYN_LORA_SUBDIR}/{name}")
+    return names
+
+
 def download_extra_loras(dest_dir: str) -> list:
     """Fetch every configured extra LoRA (config.EXTRA_LORAS /
     config.EXTRA_LORA_URLS) into dest_dir (ComfyUI's models/loras).

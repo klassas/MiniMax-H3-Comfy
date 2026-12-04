@@ -247,3 +247,54 @@ EXTRA_LORA_URL = os.getenv("EXTRA_LORA_URL", "")
 EXTRA_LORA_URL_2 = os.getenv("EXTRA_LORA_URL_2", "")
 EXTRA_LORA_URL_3 = os.getenv("EXTRA_LORA_URL_3", "")
 EXTRA_LORA_URLS = [EXTRA_LORA_URL, EXTRA_LORA_URL_2, EXTRA_LORA_URL_3]
+
+# -- Per-request dynamic LoRAs --------------------------------------------------
+# A request may carry a `loras` list (see validator._normalize_loras):
+# up to MAX_DYN_LORAS entries naming a file by bucket key and/or URL,
+# each with its own strength. When the list is present and non-empty it
+# REPLACES the env-wired slots above for that job — the caller's app
+# picks the full extra-LoRA set per generation; when it is absent the
+# env slots apply exactly as before. The handler fetches the files just
+# before building the graph (storage.download_dyn_loras); downloads
+# cache in models/loras/<DYN_LORA_SUBDIR>/ on the worker's disk, so a
+# later job on the same worker reuses them, and the graph references
+# them as "<DYN_LORA_SUBDIR>/<filename>". FL2VA (i2v) mode only: the
+# r2v graph has no extra-LoRA chain, so there `loras` is ignored (the
+# validator counts it into the job meta instead of erroring).
+MAX_DYN_LORAS = 5
+DYN_LORA_MAX_STRENGTH = 1.5
+DYN_LORA_SUBDIR = "dyn_loras"
+
+# -- Long-video chaining + frame interpolation --------------------------------
+# A request may carry `long_segments` (see validator._normalize_long_segments):
+# 2..LONG_CHAIN_MAX_SEGMENTS clips generated back to back in one job,
+# each continuing the previous clip's tail latent (the
+# ComfyUI-MiniMaxH3-PrefixStream nodes, self-fetched at boot — see
+# src/node_packs.py), then stitched into ONE mp4. The total cap keeps
+# the whole chain well inside the endpoint's execution timeout: every
+# segment costs a full generation pass, chaining saves no time.
+LONG_CHAIN_MAX_SEGMENTS = int(os.getenv("LONG_CHAIN_MAX_SEGMENTS", "6"))
+LONG_CHAIN_MAX_TOTAL_SECONDS = int(os.getenv("LONG_CHAIN_MAX_TOTAL_SECONDS", "45"))
+LONG_CHAIN_MIN_SEGMENT_SECONDS = 2
+# Protected overlap copied from the previous segment's tail, on the
+# model's 17k+5 frame grid (workflow.CONTEXT_FRAME_GRID); 39 is the
+# node pack's own default (1.625 s of context). The workflow steps it
+# down automatically when a segment is too short to hold it.
+LONG_CHAIN_CONTEXT_FRAMES = int(os.getenv("LONG_CHAIN_CONTEXT_FRAMES", "39"))
+# "native" = Native Masked AV, the pack's recommended path (needs a
+# ComfyUI build with native MiniMax H3 AV-mask support); "safe" =
+# the pack's Safe Native fallback. Deploy-time escape hatch, like
+# SPEED_LORA — flip it without a rebuild if the native path errors.
+LONG_CHAIN_CACHE_MODE = os.getenv("LONG_CHAIN_CACHE_MODE", "native").strip().lower()
+if LONG_CHAIN_CACHE_MODE not in ("native", "safe"):
+    raise ValueError(
+        f"LONG_CHAIN_CACHE_MODE must be 'native' or 'safe', got {LONG_CHAIN_CACHE_MODE!r}"
+    )
+
+# Per-request `interpolate: true` doubles the frame rate (24 -> 48)
+# with RIFE (ComfyUI-Frame-Interpolation, self-fetched at boot — see
+# src/node_packs.py) inserted just before the video mux. Worker-level
+# default is off; INTERPOLATE=1 flips the deploy-time default, and
+# the request field overrides it per job either way.
+INTERPOLATE_DEFAULT = _env_bool("INTERPOLATE", "0")
+RIFE_CKPT_NAME = os.getenv("RIFE_CKPT_NAME", "rife49.pth")

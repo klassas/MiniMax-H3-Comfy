@@ -99,6 +99,132 @@ def _normalize_ref_videos(raw) -> list[dict]:
     return refs
 
 
+def _normalize_loras(raw) -> list[dict]:
+    """loras -> [{"key": ...|None, "url": ...|None, "strength": float}, ...].
+
+    Per-request dynamic LoRAs (both modes — the handler chains them in
+    r2v mode, where this function is not called; see validate_input).
+    Each entry names a LoRA file by bucket `key` and/or download `url`
+    (a set URL wins at fetch time, mirroring the env slots' rule) and
+    may carry its own `strength` (0-1.5, default 1.0). When the list is
+    present and non-empty it replaces the env-wired EXTRA_LORA slots
+    for the job; absent/empty keeps the env behavior exactly."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValidationError(
+            "loras must be an array.",
+            hint='e.g. [{"key": "my_lora.safetensors", "strength": 0.8}]',
+        )
+    if len(raw) > config.MAX_DYN_LORAS:
+        raise ValidationError(
+            f"loras accepts at most {config.MAX_DYN_LORAS} entries.",
+            hint=f"You sent {len(raw)}.",
+        )
+    out = []
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValidationError(
+                f"loras[{i}] must be an object with a 'key' and/or 'url'.",
+                hint='e.g. {"key": "my_lora.safetensors", "strength": 0.8}',
+            )
+        key = item.get("key")
+        url = item.get("url")
+        if key is not None and not isinstance(key, str):
+            raise ValidationError(f"loras[{i}].key must be a string.")
+        if url is not None and not isinstance(url, str):
+            raise ValidationError(f"loras[{i}].url must be a string.")
+        key = (key or "").strip() or None
+        url = (url or "").strip() or None
+        if key is None and url is None:
+            raise ValidationError(
+                f"loras[{i}] must have a 'key' or a 'url'.",
+                hint="Name the LoRA file by bucket key, download URL, or both.",
+            )
+        if key is not None and not key.rsplit("/", 1)[-1]:
+            raise ValidationError(
+                f"loras[{i}].key must end with a filename.",
+                hint=f"You sent key={key!r}.",
+            )
+        strength = item.get("strength", 1.0)
+        if not isinstance(strength, (int, float)) or isinstance(strength, bool) \
+                or strength < 0 or strength > config.DYN_LORA_MAX_STRENGTH:
+            raise ValidationError(
+                f"loras[{i}].strength must be a number between 0 and {config.DYN_LORA_MAX_STRENGTH}.",
+                hint=f"You sent strength={strength!r}.",
+            )
+        out.append({"key": key, "url": url, "strength": float(strength)})
+    return out
+
+
+def _normalize_long_segments(raw) -> list[dict]:
+    """long_segments -> [{"seconds": int, "prompt": str}, ...].
+
+    Long-video chaining (FL2VA only — the handler ignores the field
+    in r2v mode, where this function is not called; see
+    validate_input). 2..config.LONG_CHAIN_MAX_SEGMENTS segments, each
+    LONG_CHAIN_MIN_SEGMENT_SECONDS..MAX_SECONDS with its own prompt,
+    the total capped at LONG_CHAIN_MAX_TOTAL_SECONDS. Absent/None
+    returns [] and the job is an ordinary single generation."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValidationError(
+            "long_segments must be an array.",
+            hint='e.g. [{"seconds": 8, "prompt": "..."}, {"seconds": 8, "prompt": "..."}]',
+        )
+    if len(raw) < 2:
+        raise ValidationError(
+            "long_segments must contain at least 2 segments.",
+            hint="For a single clip, omit long_segments and use the plain prompt/seconds fields.",
+        )
+    if len(raw) > config.LONG_CHAIN_MAX_SEGMENTS:
+        raise ValidationError(
+            f"long_segments accepts at most {config.LONG_CHAIN_MAX_SEGMENTS} segments.",
+            hint=f"You sent {len(raw)}.",
+        )
+    out = []
+    total = 0
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValidationError(
+                f"long_segments[{i}] must be an object with 'seconds' and 'prompt'.",
+                hint='e.g. {"seconds": 8, "prompt": "..."}',
+            )
+        seconds = item.get("seconds")
+        if not isinstance(seconds, (int, float)) or isinstance(seconds, bool) \
+                or seconds != int(seconds):
+            raise ValidationError(
+                f"long_segments[{i}].seconds must be an integer.",
+                hint=f"Allowed range: {config.LONG_CHAIN_MIN_SEGMENT_SECONDS}-{config.MAX_SECONDS}",
+            )
+        seconds = int(seconds)
+        if seconds < config.LONG_CHAIN_MIN_SEGMENT_SECONDS or seconds > config.MAX_SECONDS:
+            raise ValidationError(
+                f"long_segments[{i}].seconds must be between "
+                f"{config.LONG_CHAIN_MIN_SEGMENT_SECONDS} and {config.MAX_SECONDS}.",
+                hint=f"You sent seconds={seconds}.",
+            )
+        seg_prompt = item.get("prompt")
+        if not isinstance(seg_prompt, str) or not seg_prompt.strip():
+            raise ValidationError(f"long_segments[{i}].prompt is required.")
+        seg_prompt = seg_prompt.strip()
+        if len(seg_prompt) > config.MAX_PROMPT_LENGTH:
+            raise ValidationError(
+                f"long_segments[{i}].prompt exceeds max length ({config.MAX_PROMPT_LENGTH} chars).",
+                hint="Shorten the segment prompt.",
+            )
+        total += seconds
+        out.append({"seconds": seconds, "prompt": seg_prompt})
+    if total > config.LONG_CHAIN_MAX_TOTAL_SECONDS:
+        raise ValidationError(
+            f"long_segments total duration must be at most "
+            f"{config.LONG_CHAIN_MAX_TOTAL_SECONDS} seconds.",
+            hint=f"Your segments add up to {total} seconds.",
+        )
+    return out
+
+
 def validate_input(inp: dict) -> dict:
     """Validate and normalize job input. Returns a cleaned dict with defaults applied."""
     if not isinstance(inp, dict):
@@ -132,6 +258,38 @@ def validate_input(inp: dict) -> dict:
             "ref_videos requires the R2V endpoint.",
             hint="Send this request to the MiniMax-H3 R2V endpoint (WORKER_MODE=r2v).",
         )
+
+    # Per-request dynamic LoRAs. Both graphs chain them after
+    # the speed LoRA (the ref2va branch of _model_branch takes
+    # the same extra_loras list since 2026-12-05), so both
+    # modes validate them the same way.
+    dyn_loras = _normalize_loras(inp.get("loras"))
+    loras_ignored = 0
+
+    # Long-video chaining + frame interpolation. Same treatment as
+    # `loras`: FL2VA validates them; on r2v deployments both fields
+    # are ignored rather than rejected (the r2v graph has neither a
+    # chaining nor an interpolation path) — long_segments is counted
+    # and interpolate flagged, so the handler can note them in the
+    # job meta.
+    if config.WORKER_MODE == "r2v":
+        long_segments = []
+        raw_segments = inp.get("long_segments")
+        if isinstance(raw_segments, list):
+            long_segments_ignored = len(raw_segments)
+        elif raw_segments is not None:
+            long_segments_ignored = 1
+        else:
+            long_segments_ignored = 0
+        interpolate = False
+        interpolate_ignored = bool(inp.get("interpolate"))
+    else:
+        long_segments = _normalize_long_segments(inp.get("long_segments"))
+        long_segments_ignored = 0
+        interpolate = inp.get("interpolate", config.INTERPOLATE_DEFAULT)
+        if not isinstance(interpolate, bool):
+            raise ValidationError("interpolate must be a boolean.")
+        interpolate_ignored = False
 
     prompt = inp.get("prompt", "")
     if not isinstance(prompt, str):
@@ -332,6 +490,12 @@ def validate_input(inp: dict) -> dict:
         "lora_strength": float(lora_strength),
         "lora_strength_2": float(lora_strength_2),
         "lora_strength_3": float(lora_strength_3),
+        "loras": dyn_loras,
+        "loras_ignored": loras_ignored,
+        "long_segments": long_segments,
+        "long_segments_ignored": long_segments_ignored,
+        "interpolate": interpolate,
+        "interpolate_ignored": interpolate_ignored,
         "attention": attention,
         "video_vae": video_vae,
         "ignored_params": ignored,

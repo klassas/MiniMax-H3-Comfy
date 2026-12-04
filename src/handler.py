@@ -33,9 +33,14 @@ from src.comfy_client import ComfyClient, ComfyError, new_client_id
 from src.errors import InferenceError, ValidationError, format_error
 from src.image import fetch_image, fetch_last_image, fetch_ref_images, fetch_ref_videos, preprocess_image
 from src.model_link import ModelLinkError, link_model_cache
-from src.storage import download_extra_loras, download_speed_lora, upload_video
+from src.node_packs import PACK_FRAME_INTERPOLATION, PACK_PREFIX_STREAM, ensure_node_packs
+from src.storage import download_dyn_loras, download_extra_loras, download_speed_lora, upload_video
 from src.validator import validate_input
-from src.workflow import OUTPUT_NODE_ID, VAE_VIDEO_FILES, build_r2v_workflow, build_workflow
+from src.workflow import (
+    OUTPUT_NODE_ID, VAE_VIDEO_FILES, add_interpolation, build_chain_segment_workflow,
+    build_r2v_workflow, build_stitch_workflow, build_workflow, context_frames_for,
+    frame_length,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -48,6 +53,11 @@ _COMFY_ERROR: Exception | None = None
 _comfy_process: subprocess.Popen | None = None
 _client = ComfyClient(host=config.COMFY_HOST, port=config.COMFY_PORT)
 _EXTRA_LORA_NAMES: list = [None, None, None]
+# Node-pack availability from the boot-time self-fetch
+# (src/node_packs.py): {pack name: bool}. Empty until boot runs;
+# chain/interpolation jobs check it and fail with a clear error
+# when their pack is missing instead of dying inside ComfyUI.
+_NODE_PACKS: dict = {}
 
 
 # -- ComfyUI subprocess boot ───────────────────────────────────────────────────
@@ -57,7 +67,7 @@ def _boot_comfy_bg() -> None:
     ComfyUI, and wait for its HTTP server to answer. Runs on a background
     thread so request validation can overlap the boot, same pattern as the
     diffusers sibling's background model load."""
-    global _COMFY_ERROR, _comfy_process, _EXTRA_LORA_NAMES
+    global _COMFY_ERROR, _comfy_process, _EXTRA_LORA_NAMES, _NODE_PACKS
     try:
         logger.info("Linking Model Cache snapshot into ComfyUI models/...")
         snapshot_root = link_model_cache(os.path.join(config.COMFY_DIR, "models"))
@@ -78,6 +88,19 @@ def _boot_comfy_bg() -> None:
         )
         if speed_lora_name:
             logger.info("Speed LoRA (Pika H3 Flex) enabled: %s", speed_lora_name)
+
+        # Custom-node packs for long-video chaining / interpolation.
+        # Fetched BEFORE ComfyUI starts so its custom_nodes scan sees
+        # them. A failed fetch never blocks boot (legacy jobs do not
+        # need the packs); _run_job checks _NODE_PACKS per job.
+        _NODE_PACKS = ensure_node_packs(
+            os.path.join(config.COMFY_DIR, "custom_nodes")
+        )
+        for _pack, _ok in _NODE_PACKS.items():
+            logger.info(
+                "Node pack %s: %s", _pack,
+                "ready" if _ok else "UNAVAILABLE (jobs needing it will fail with a clear error)",
+            )
 
         logger.info("Starting ComfyUI subprocess in %s", config.COMFY_DIR)
         comfy_args = [
@@ -205,6 +228,22 @@ def _run_job(job_id: str, params: dict) -> dict:
             hint="The endpoint's Model Cache snapshot predates it; use video_vae='fp16' or refresh the cache.",
         )
 
+    # Long-chain / interpolation jobs need their node packs (fetched
+    # at boot, src/node_packs.py). Fail here, before any GPU work,
+    # with the reason — not inside ComfyUI as an unknown-node error.
+    if params["long_segments"] and not _NODE_PACKS.get(PACK_PREFIX_STREAM, False):
+        raise InferenceError(
+            "long_segments needs the ComfyUI-MiniMaxH3-PrefixStream node pack, "
+            "which this worker could not fetch at boot.",
+            hint="Check the worker log for the pack download error, then restart the worker.",
+        )
+    if params["interpolate"] and not _NODE_PACKS.get(PACK_FRAME_INTERPOLATION, False):
+        raise InferenceError(
+            "interpolate needs the ComfyUI-Frame-Interpolation node pack, "
+            "which this worker could not fetch at boot.",
+            hint="Check the worker log for the pack download error, then restart the worker.",
+        )
+
     t0 = time.perf_counter()
     if is_r2v:
         ref_names = _prepare_ref_images(params, job_id)
@@ -212,6 +251,49 @@ def _run_job(job_id: str, params: dict) -> dict:
     else:
         first_name, last_name = _prepare_images(params, job_id)
     timings["preprocess_s"] = round(time.perf_counter() - t0, 3)
+
+    # Per-request dynamic LoRAs (both modes since 2026-12-05:
+    # the r2v graph chains them after the speed LoRA too).
+    # Files fetch into models/loras/dyn_loras/ and cache across
+    # jobs on this worker. When present they REPLACE the
+    # env-wired slots for this job — the caller's app picks the
+    # full extra-LoRA set per generation; when absent the env
+    # slots apply exactly as before (FL2VA only: r2v never had
+    # env slots, so there the chain stays empty).
+    dyn_lora_names: list = []
+    if params["loras"]:
+        t0 = time.perf_counter()
+        dyn_lora_names = download_dyn_loras(
+            params["loras"],
+            os.path.join(config.COMFY_DIR, "models", "loras"),
+        )
+        timings["lora_fetch_s"] = round(time.perf_counter() - t0, 3)
+
+    if dyn_lora_names:
+        extra_loras = [
+            (name, entry["strength"])
+            for name, entry in zip(dyn_lora_names, params["loras"])
+        ]
+        meta_loras = [
+            {"name": name, "strength": entry["strength"]}
+            for name, entry in zip(dyn_lora_names, params["loras"])
+        ]
+    elif is_r2v:
+        extra_loras = []
+        meta_loras = []
+    else:
+        extra_loras = [
+            (
+                _EXTRA_LORA_NAMES[i] if params[f"lora_strength{'_' + str(i + 1) if i else ''}"] > 0 else None,
+                params[f"lora_strength{'_' + str(i + 1) if i else ''}"],
+            )
+            for i in range(3)
+        ]
+        meta_loras = [
+            {"name": _EXTRA_LORA_NAMES[i],
+             "strength": params[f"lora_strength{'_' + str(i + 1) if i else ''}"] if _EXTRA_LORA_NAMES[i] else 0}
+            for i in range(3)
+        ]
 
     seed = params["seed"]
     if seed < 0:
@@ -230,10 +312,12 @@ def _run_job(job_id: str, params: dict) -> dict:
         video_vae=params["video_vae"],
         filename_prefix=f"minimax_h3/{job_id}",
     )
+    chain_info = None
     if is_r2v:
         workflow = build_r2v_workflow(
             ref_image_names=ref_names,
             ref_video_names=ref_video_names,
+            extra_loras=extra_loras,
             turbo=params["turbo"],
             speed_lora=(
                 config.SPEED_LORA if params["turbo"] else "off"
@@ -242,27 +326,31 @@ def _run_job(job_id: str, params: dict) -> dict:
             scheduler=params["scheduler"],
             **common,
         )
+    elif params["long_segments"]:
+        workflow = None  # a chain of prompts, run by _run_chain_job below
     else:
         workflow = build_workflow(
             speed_lora=config.SPEED_LORA,
             first_frame_name=first_name,
             last_frame_name=last_name,
-            extra_loras=[
-                (
-                    _EXTRA_LORA_NAMES[i] if params[f"lora_strength{'_' + str(i + 1) if i else ''}"] > 0 else None,
-                    params[f"lora_strength{'_' + str(i + 1) if i else ''}"],
-                )
-                for i in range(3)
-            ],
+            extra_loras=extra_loras,
             **common,
         )
+        if params["interpolate"]:
+            workflow = add_interpolation(workflow, config.RIFE_CKPT_NAME)
 
     client_id = new_client_id()
     t0 = time.perf_counter()
     try:
-        prompt_id = _client.queue(workflow, client_id)
-        _client.wait_for_completion(prompt_id, client_id, config.COMFY_INFERENCE_TIMEOUT_S)
-        video_bytes = _client.fetch_output(prompt_id, OUTPUT_NODE_ID)
+        if workflow is None:
+            video_bytes, chain_info = _run_chain_job(
+                job_id, params, extra_loras, seed,
+                first_name, last_name, client_id,
+            )
+        else:
+            prompt_id = _client.queue(workflow, client_id)
+            _client.wait_for_completion(prompt_id, client_id, config.COMFY_INFERENCE_TIMEOUT_S)
+            video_bytes = _client.fetch_output(prompt_id, OUTPUT_NODE_ID)
     except ComfyError as e:
         raise InferenceError(str(e))
     timings["inference_s"] = round(time.perf_counter() - t0, 3)
@@ -289,13 +377,22 @@ def _run_job(job_id: str, params: dict) -> dict:
     timings["upload_s"] = round(time.perf_counter() - t0, 3)
     timings["total_s"] = round(sum(timings.values()), 3)
 
+    # Effective output numbers: a chain's totals come from its
+    # segments, and interpolation doubles the frame rate (RIFE emits
+    # 2N-1 frames for N inputs, so the duration is unchanged).
+    out_seconds = chain_info["total_seconds"] if chain_info else params["seconds"]
+    out_frames = chain_info["frames"] if chain_info else params["num_frames"]
+    if params["interpolate"]:
+        out_frames = out_frames * 2 - 1
+    out_fps = params["fps"] * 2 if params["interpolate"] else params["fps"]
+
     meta = {
         "mode": params["mode"],
-        "seconds": params["seconds"],
-        "fps": params["fps"],
-        "frames": params["num_frames"],
+        "seconds": out_seconds,
+        "fps": out_fps,
+        "frames": out_frames,
         "seed": seed,
-        "steps": _reported_steps(workflow),
+        "steps": chain_info["steps"] if chain_info else _reported_steps(workflow),
         "cfg_scale": params["cfg_scale"],
         "width": params["width"],
         "height": params["height"],
@@ -304,11 +401,7 @@ def _run_job(job_id: str, params: dict) -> dict:
         "audio_sampling_rate": None if params["mute"] else 32000,
         "attention": params["attention"],
         "video_vae": params["video_vae"],
-        "loras": [
-            {"name": _EXTRA_LORA_NAMES[i],
-             "strength": params[f"lora_strength{'_' + str(i + 1) if i else ''}"] if _EXTRA_LORA_NAMES[i] else 0}
-            for i in range(3)
-        ],
+        "loras": meta_loras,
         "ignored_params": params["ignored_params"],
     }
     if is_r2v:
@@ -319,6 +412,24 @@ def _run_job(job_id: str, params: dict) -> dict:
             ref_image_size=params["ref_image_size"],
             scheduler=params["scheduler"],
         )
+        if params["loras_ignored"]:
+            # The r2v graph has no extra-LoRA chain; say so in the
+            # meta instead of silently dropping the caller's LoRAs.
+            meta["loras_ignored"] = params["loras_ignored"]
+        if params["long_segments_ignored"]:
+            # Same for chaining: the r2v graph has no continuation
+            # path, so the field was ignored, noted here.
+            meta["long_segments_ignored"] = params["long_segments_ignored"]
+        if params["interpolate_ignored"]:
+            meta["interpolate_ignored"] = True
+    if chain_info:
+        meta["long_chain"] = {
+            "segments": len(params["long_segments"]),
+            "total_seconds": chain_info["total_seconds"],
+            "context_frames": chain_info["context_frames"],
+        }
+    if params["interpolate"]:
+        meta["interpolate"] = True
 
     return {
         "status": "completed",
@@ -326,6 +437,90 @@ def _run_job(job_id: str, params: dict) -> dict:
         "meta": meta,
         "timing": timings,
     }
+
+
+def _run_chain_job(job_id, params, extra_loras, seed, first_name, last_name, client_id):
+    """Run a long-video chain: one segment prompt per long_segments
+    entry, then one stitch prompt. Returns (video_bytes, info).
+
+    Segment i>0 continues segment i-1's sampler latent, carried
+    through MiniMaxSaveLatent/MiniMaxLoadLatent files under
+    minimax_h3/<job_id>_chain (clip_index is 1-based there: segment
+    j saves at j+1, segment i loads at i). Keyframes apply to the
+    first segment only — the Applier drops native keyframes inside
+    the protected head of a continuation. Each segment's mp4 is
+    fetched and re-uploaded into ComfyUI's input/ dir so the stitch
+    graph's LoadVideo can read it (the same route reference videos
+    take). Interpolation, when requested, is applied once, on the
+    stitched video."""
+    segments = params["long_segments"]
+    latent_prefix = f"minimax_h3/{job_id}_chain"
+    steps = params["steps"] if params["steps"] is not None else config.DEFAULT_STEPS
+
+    protected = [0]
+    for seg in segments[1:]:
+        ctx = context_frames_for(
+            frame_length(seg["seconds"], params["fps"]),
+            config.LONG_CHAIN_CONTEXT_FRAMES,
+        )
+        if ctx <= 0:
+            raise InferenceError(
+                f"A {seg['seconds']}s segment is too short to continue into.",
+                hint="Make every segment after the first at least 2 seconds.",
+            )
+        protected.append(ctx)
+
+    segment_names = []
+    for i, seg in enumerate(segments):
+        graph = build_chain_segment_workflow(
+            prompt=seg["prompt"],
+            width=params["width"],
+            height=params["height"],
+            seconds=seg["seconds"],
+            seed=seed + i,
+            speed_lora=config.SPEED_LORA,
+            steps=params["steps"],
+            first_frame_name=first_name if i == 0 else None,
+            last_frame_name=last_name if i == 0 else None,
+            mute=params["mute"],
+            filename_prefix=f"minimax_h3/{job_id}_seg{i}",
+            attention=config.ATTENTION_BACKENDS[params["attention"]],
+            video_vae=params["video_vae"],
+            extra_loras=extra_loras,
+            context_latent_prefix=latent_prefix if i > 0 else None,
+            context_clip_index=i,
+            protected_frames=protected[i],
+            cache_mode=config.LONG_CHAIN_CACHE_MODE,
+            save_latent_prefix=latent_prefix if i < len(segments) - 1 else None,
+            save_latent_index=i + 1,
+        )
+        prompt_id = _client.queue(graph, client_id)
+        _client.wait_for_completion(prompt_id, client_id, config.COMFY_INFERENCE_TIMEOUT_S)
+        seg_bytes = _client.fetch_output(prompt_id, OUTPUT_NODE_ID)
+        segment_names.append(_client.upload_image(seg_bytes, f"{job_id}_seg{i}.mp4"))
+
+    stitch = build_stitch_workflow(
+        segment_names,
+        protected,
+        filename_prefix=f"minimax_h3/{job_id}",
+        mute=params["mute"],
+    )
+    if params["interpolate"]:
+        stitch = add_interpolation(stitch, config.RIFE_CKPT_NAME)
+    prompt_id = _client.queue(stitch, client_id)
+    _client.wait_for_completion(prompt_id, client_id, config.COMFY_INFERENCE_TIMEOUT_S)
+    video_bytes = _client.fetch_output(prompt_id, OUTPUT_NODE_ID)
+
+    total_frames = sum(
+        frame_length(seg["seconds"], params["fps"]) for seg in segments
+    ) - sum(protected)
+    info = {
+        "steps": steps,
+        "frames": total_frames,
+        "total_seconds": sum(seg["seconds"] for seg in segments),
+        "context_frames": protected,
+    }
+    return video_bytes, info
 
 
 def _reported_steps(workflow: dict) -> int:
@@ -347,6 +542,19 @@ def handler(job: dict) -> dict:
     Single I2V:   {"input": {"image_url": "...", "prompt": "..."}}
     Single R2V:   {"input": {"ref_images": [{"url": "..."}], "prompt": "<Picture 1> ..."}}
                   (WORKER_MODE=r2v deployments only)
+    Any job may add "loras": [{"key": "...", "strength": 0.8}, ...]
+                  to chain per-request LoRAs instead of the env-wired
+                  slots (fetched from the bucket / URL at job time;
+                  ignored on R2V deployments, noted in the job meta).
+    Long video:   {"input": {"prompt": "...", "long_segments":
+                  [{"seconds": 8, "prompt": "..."}, {"seconds": 8, "prompt": "..."}]}}
+                  (FL2VA only; the segments generate back to back,
+                  each continuing the previous segment's tail latent,
+                  and return ONE stitched mp4; ignored on R2V
+                  deployments, noted in the job meta).
+    Any FL2VA job may add "interpolate": true for RIFE 24 -> 48 fps
+                  interpolation (ignored on R2V deployments, noted in
+                  the job meta).
     Batch:        {"input": {"batch": [{...}, {...}], "resolution": "480p"}}
     Health:       {"input": {"op": "health"}}  (SERVE_MODE=api / Pod deploy path)
     """
