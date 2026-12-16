@@ -313,7 +313,9 @@ def _run_job(job_id: str, params: dict) -> dict:
         filename_prefix=f"minimax_h3/{job_id}",
     )
     chain_info = None
-    if is_r2v:
+    if is_r2v and params["long_segments"]:
+        workflow = None  # r2v chain, run by _run_chain_job
+    elif is_r2v:
         workflow = build_r2v_workflow(
             ref_image_names=ref_names,
             ref_video_names=ref_video_names,
@@ -345,7 +347,13 @@ def _run_job(job_id: str, params: dict) -> dict:
         if workflow is None:
             video_bytes, chain_info = _run_chain_job(
                 job_id, params, extra_loras, seed,
-                first_name, last_name, client_id,
+                first_name if not is_r2v else None,
+                last_name if not is_r2v else None,
+                client_id,
+                ref_names=ref_names if is_r2v else None,
+                ref_video_names=(
+                    ref_video_names if is_r2v else None
+                ),
             )
         else:
             prompt_id = _client.queue(workflow, client_id)
@@ -439,7 +447,10 @@ def _run_job(job_id: str, params: dict) -> dict:
     }
 
 
-def _run_chain_job(job_id, params, extra_loras, seed, first_name, last_name, client_id):
+def _run_chain_job(
+    job_id, params, extra_loras, seed, first_name, last_name,
+    client_id, ref_names=None, ref_video_names=None,
+):
     """Run a long-video chain: one segment prompt per long_segments
     entry, then one stitch prompt. Returns (video_bytes, info).
 
@@ -472,6 +483,54 @@ def _run_chain_job(job_id, params, extra_loras, seed, first_name, last_name, cli
 
     segment_names = []
     for i, seg in enumerate(segments):
+        if ref_names is not None:
+            graph = build_r2v_workflow(
+                prompt=seg["prompt"],
+                width=params["width"],
+                height=params["height"],
+                seconds=seg["seconds"],
+                seed=seed + i,
+                ref_image_names=ref_names,
+                ref_video_names=ref_video_names,
+                extra_loras=extra_loras,
+                turbo=params["turbo"],
+                speed_lora=(
+                    config.SPEED_LORA if params["turbo"] else "off"
+                ),
+                steps=params["steps"],
+                ref_image_size=params["ref_image_size"],
+                scheduler=params["scheduler"],
+                mute=params["mute"],
+                filename_prefix=f"minimax_h3/{job_id}_seg{i}",
+                attention=config.ATTENTION_BACKENDS[
+                    params["attention"]
+                ],
+                video_vae=params["video_vae"],
+                context_latent_prefix=(
+                    latent_prefix if i > 0 else None
+                ),
+                context_clip_index=i,
+                protected_frames=protected[i],
+                cache_mode=config.LONG_CHAIN_CACHE_MODE,
+                save_latent_prefix=(
+                    latent_prefix if i < len(segments) - 1 else None
+                ),
+                save_latent_index=i + 1,
+            )
+            prompt_id = _client.queue(graph, client_id)
+            _client.wait_for_completion(
+                prompt_id, client_id,
+                config.COMFY_INFERENCE_TIMEOUT_S,
+            )
+            seg_bytes = _client.fetch_output(
+                prompt_id, OUTPUT_NODE_ID,
+            )
+            segment_names.append(
+                _client.upload_image(
+                    seg_bytes, f"{job_id}_seg{i}.mp4",
+                ),
+            )
+            continue
         graph = build_chain_segment_workflow(
             prompt=seg["prompt"],
             width=params["width"],

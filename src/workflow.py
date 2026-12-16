@@ -461,6 +461,12 @@ def build_r2v_workflow(
     filename_prefix: str = "minimax_h3/output",
     attention: str | None = None,
     video_vae: str = "fp16",
+    context_latent_prefix: str | None = None,
+    context_clip_index: int = 0,
+    protected_frames: int = 0,
+    cache_mode: str = "native",
+    save_latent_prefix: str | None = None,
+    save_latent_index: int = 0,
 ) -> dict:
     """Build the ComfyUI API-format prompt dict for one Reference-to-Video job.
 
@@ -534,6 +540,61 @@ def build_r2v_workflow(
         r2v_inputs[ref_video_input_key(i)] = [comp_id, 0]
 
     nodes["h3"] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": r2v_inputs}
+
+    if context_latent_prefix or save_latent_prefix:
+        # Long-chain segment (2026-12-16): same PrefixStream
+        # wiring as the FL2VA chain segment.
+        if attention:
+            nodes["attention"] = {
+                "class_type": "AttentionBackendOverride",
+                "inputs": {"model": model_ref, "backend": attention},
+            }
+            model_ref = ["attention", 0]
+        cond_ref = ["h3", 0]
+        latent_ref = ["h3", 1]
+        if context_latent_prefix:
+            nodes["continuation_config"] = {
+                "class_type": PREFIX_CONFIG_NODE,
+                "inputs": {
+                    "cache_mode": CACHE_MODE_NAMES[cache_mode],
+                    "continuation_frames": str(protected_frames),
+                },
+            }
+            nodes["load_context"] = {
+                "class_type": PREFIX_LOAD_LATENT_NODE,
+                "inputs": {
+                    "latent_path": context_latent_prefix,
+                    "clip_index": context_clip_index,
+                },
+            }
+            nodes["applier"] = {
+                "class_type": PREFIX_APPLIER_NODE,
+                "inputs": {
+                    "model": model_ref,
+                    "conditioning": ["h3", 0],
+                    "cache_config": ["continuation_config", 0],
+                    "context_latent": ["load_context", 0],
+                    "target_latent": ["h3", 1],
+                },
+            }
+            model_ref = ["applier", 0]
+            cond_ref = ["applier", 1]
+            latent_ref = ["applier", 3]
+        _chain_sampling_and_output(
+            nodes, model_ref, cond_ref, latent_ref, seed, steps,
+            mute, filename_prefix, flex=speed_lora == "flex",
+            scheduler_name=scheduler,
+        )
+        if save_latent_prefix:
+            nodes["save_latent"] = {
+                "class_type": PREFIX_SAVE_LATENT_NODE,
+                "inputs": {
+                    "latent": ["sampler", 0],
+                    "filename_prefix": save_latent_prefix,
+                    "clip_index": save_latent_index,
+                },
+            }
+        return nodes
 
     return _sampling_and_output(
         nodes, model_ref, "h3", seed, steps, scheduler, mute, filename_prefix,
@@ -658,6 +719,7 @@ def _chain_sampling_and_output(
     mute: bool,
     filename_prefix: str,
     flex: bool = False,
+    scheduler_name: str = "simple",
 ) -> dict:
     """Sampler chain + decode + mux for chain segment graphs. Mirrors
     _sampling_and_output node for node, except the conditioning /
@@ -683,7 +745,7 @@ def _chain_sampling_and_output(
             "class_type": "BasicScheduler",
             "inputs": {
                 "model": model_ref,
-                "scheduler": "simple",
+                "scheduler": scheduler_name,
                 "steps": steps,
                 "denoise": 1.0,
             },

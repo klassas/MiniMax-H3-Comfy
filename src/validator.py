@@ -266,30 +266,16 @@ def validate_input(inp: dict) -> dict:
     dyn_loras = _normalize_loras(inp.get("loras"))
     loras_ignored = 0
 
-    # Long-video chaining + frame interpolation. Same treatment as
-    # `loras`: FL2VA validates them; on r2v deployments both fields
-    # are ignored rather than rejected (the r2v graph has neither a
-    # chaining nor an interpolation path) — long_segments is counted
-    # and interpolate flagged, so the handler can note them in the
-    # job meta.
-    if config.WORKER_MODE == "r2v":
-        long_segments = []
-        raw_segments = inp.get("long_segments")
-        if isinstance(raw_segments, list):
-            long_segments_ignored = len(raw_segments)
-        elif raw_segments is not None:
-            long_segments_ignored = 1
-        else:
-            long_segments_ignored = 0
-        interpolate = False
-        interpolate_ignored = bool(inp.get("interpolate"))
-    else:
-        long_segments = _normalize_long_segments(inp.get("long_segments"))
-        long_segments_ignored = 0
-        interpolate = inp.get("interpolate", config.INTERPOLATE_DEFAULT)
-        if not isinstance(interpolate, bool):
-            raise ValidationError("interpolate must be a boolean.")
-        interpolate_ignored = False
+    # Long-video chaining + frame interpolation. Both modes
+    # validate them (r2v chaining added 2026-12-16: the
+    # PrefixStream Applier sits between the R2V node and the
+    # sampler the same way as FL2VA).
+    long_segments = _normalize_long_segments(inp.get("long_segments"))
+    long_segments_ignored = 0
+    interpolate = inp.get("interpolate", config.INTERPOLATE_DEFAULT)
+    if not isinstance(interpolate, bool):
+        raise ValidationError("interpolate must be a boolean.")
+    interpolate_ignored = False
 
     prompt = inp.get("prompt", "")
     if not isinstance(prompt, str):
