@@ -17,6 +17,12 @@ the node signatures src/workflow.py builds against cannot drift:
       "RIFE VFI" — 24 -> 48 fps interpolation. The RIFE checkpoint
       itself is NOT in the repo zip: the node downloads it from the
       pack's GitHub release the first time it runs.
+  comfyui-obvpm-timeline (chanon)
+      H3LoadMCtx / H3MCtxPinSpec / H3MCtxApplyPins /
+      H3TrimAndSaveVideoWithMCtx / H3Assemble — stateful OBVPM
+      takes. Installed INSTEAD of PrefixStream on an OBVPM endpoint:
+      OBVPM refuses a session where another pack has patched H3's
+      PackedLayout, which PrefixStream does.
 
 A failed fetch never blocks boot: plain T2V/I2V/R2V jobs do not
 need the packs. ensure_node_packs() returns a per-pack status the
@@ -36,6 +42,7 @@ logger = logging.getLogger("minimax-h3-comfy")
 
 PACK_PREFIX_STREAM = "ComfyUI-MiniMaxH3-PrefixStream"
 PACK_FRAME_INTERPOLATION = "ComfyUI-Frame-Interpolation"
+PACK_OBVPM_TIMELINE = "comfyui-obvpm-timeline"
 
 # name -> (pinned codeload zip URL, marker file proving the install)
 _PACKS = {
@@ -47,6 +54,11 @@ _PACKS = {
     PACK_FRAME_INTERPOLATION: (
         "https://codeload.github.com/Fannovel16/ComfyUI-Frame-Interpolation"
         "/zip/26545cc2dd95bc3d27f056016300673bdeee78f5",
+        "__init__.py",
+    ),
+    PACK_OBVPM_TIMELINE: (
+        "https://codeload.github.com/chanon/comfyui-obvpm-timeline"
+        "/zip/068a97b4786daef8d67277fe323297fb86d54a3f",
         "__init__.py",
     ),
 }
@@ -108,7 +120,32 @@ def _install_pack(name: str, custom_nodes_dir: str) -> bool:
         return False
 
 
-def ensure_node_packs(custom_nodes_dir: str) -> dict:
-    """Fetch every pack into custom_nodes_dir (skipping ones already
-    installed) and return {pack name: available?}. Never raises."""
-    return {name: _install_pack(name, custom_nodes_dir) for name in _PACKS}
+def ensure_node_packs(custom_nodes_dir: str,
+                      obvpm_enabled: bool = False) -> dict:
+    """Fetch the packs this deployment needs into custom_nodes_dir
+    (skipping ones already installed) and return
+    {pack name: available?}. Never raises.
+
+    An OBVPM endpoint gets ONLY the OBVPM timeline pack. PrefixStream
+    is removed if a previous boot on this disk installed it, because
+    its PackedLayout patch makes OBVPM's Apply Pins refuse the whole
+    session; a legacy endpoint re-fetches it on its next boot.
+    Frame interpolation is not part of OBVPM minimal mode."""
+    if obvpm_enabled:
+        prefix_dir = os.path.join(custom_nodes_dir, PACK_PREFIX_STREAM)
+        if os.path.isdir(prefix_dir):
+            logger.info(
+                "Removing %s for OBVPM mode (PackedLayout conflict)",
+                prefix_dir)
+            shutil.rmtree(prefix_dir, ignore_errors=True)
+        return {
+            PACK_OBVPM_TIMELINE: _install_pack(
+                PACK_OBVPM_TIMELINE, custom_nodes_dir),
+            PACK_PREFIX_STREAM: False,
+            PACK_FRAME_INTERPOLATION: pack_available(
+                custom_nodes_dir, PACK_FRAME_INTERPOLATION),
+        }
+    return {
+        name: _install_pack(name, custom_nodes_dir)
+        for name in (PACK_PREFIX_STREAM, PACK_FRAME_INTERPOLATION)
+    }

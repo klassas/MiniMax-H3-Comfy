@@ -999,3 +999,240 @@ def build_stitch_workflow(
         },
     }
     return nodes
+
+
+# -- OBVPM minimal mode (comfyui-obvpm-timeline) ------------------------------
+#
+# One stateful take per job on a dedicated Ref2VA + Flex endpoint.
+# The graph is the R2V graph with three changes: the raw length
+# includes pinned scaffolding (trimmed by the save node), Apply Pins
+# sits between MiniMaxH3ReferenceToVideo and the guider/sampler, and
+# H3TrimAndSaveVideoWithMCtx writes the MP4 + .mctx.safetensors pair
+# instead of CreateVideo/SaveVideo. Reference images ride every take
+# exactly as in R2V, so identity references are present even when a
+# parent take ends on closed eyes or an intense expression; the pin
+# carries motion/pose/audio continuity from the parent's latents.
+# Node class names and inputs are from the pinned pack commit in
+# src/node_packs.py.
+
+OBVPM_LOAD_NODE = "H3LoadMCtx"
+OBVPM_PIN_SPEC_NODE = "H3MCtxPinSpec"
+OBVPM_APPLY_PINS_NODE = "H3MCtxApplyPins"
+OBVPM_SAVE_NODE = "H3TrimAndSaveVideoWithMCtx"
+OBVPM_ASSEMBLE_NODE = "H3Assemble"
+OBVPM_OUTPUT_NODE_ID = "obvpm_save"
+OBVPM_ASSEMBLE_OUTPUT_NODE_ID = "obvpm_assemble"
+
+
+def obvpm_raw_frames(seconds: float, pin_count: int,
+                     pin_window: int = 39) -> int:
+    """Raw take length for a delivered target of `seconds`.
+
+    Delivered frames = raw - pinned scaffolding, and raw must sit on
+    the 17k+5 grid, so the target plus one window per pin is snapped
+    UP to the grid: the delivered segment is never shorter than
+    asked, at most 16 frames (0.67 s) longer."""
+    target = frame_length(seconds) + pin_count * pin_window
+    return target + (FRAME_OFFSET - (target % FRAME_GRID)) % FRAME_GRID
+
+
+def _obvpm_pin_spec(mctx_ref: list, take_from: str, place: str,
+                    pin_window: int, upstream_ref: list | None = None,
+                    take_from_frame: int = 0) -> dict:
+    inputs = {
+        "mctx": mctx_ref,
+        "window": str(pin_window),
+        "take_from": take_from,
+        "take_from_frame": take_from_frame,
+        "place": place,
+        "place_at_frame": 0,
+        "audio_window": 0,
+        "mode": "masked",
+        "mask_ramp_frames": 0,
+        "mask_ramp_edge": 0.0,
+        "mask_hold": 0.0,
+    }
+    if upstream_ref is not None:
+        inputs["pin_specs"] = upstream_ref
+    return {"class_type": OBVPM_PIN_SPEC_NODE, "inputs": inputs}
+
+
+def build_obvpm_workflow(
+    prompt: str,
+    width: int,
+    height: int,
+    seconds: float,
+    seed: int,
+    ref_image_names: list[str],
+    action: str,
+    parent_clip: str | None = None,
+    left_clip: str | None = None,
+    right_clip: str | None = None,
+    bridge_left_cut: int | None = None,
+    bridge_right_cut: int | None = None,
+    pin_window: int = 39,
+    extra_loras: list | None = None,
+    ref_image_size: str = "match",
+    mute: bool = False,
+    base_folder: str = "obvpm",
+    filename_prefix: str = "take",
+    metadata_json: str = "",
+    attention: str | None = None,
+    video_vae: str = "fp16",
+) -> dict:
+    """Build one OBVPM take graph (root / extend / bridge).
+
+    `parent_clip` / `left_clip` / `right_clip` are output-relative
+    MP4 paths whose .mctx.safetensors sidecars sit beside them (the
+    handler downloads each pair into ComfyUI's output folder first).
+    Flex is fixed: Ref2VA Flex LoRA + lcm + ManualSigmas, 6 steps,
+    with the caller's dynamic LoRAs chained after it."""
+    pin_count = {"root": 0, "extend": 1, "bridge": 2}[action]
+    length = obvpm_raw_frames(seconds, pin_count, pin_window)
+
+    nodes = _shared_loaders(REF_UNET_NAME, video_vae)
+    model_ref = _model_branch(
+        nodes, "flex", REF_LORA_NAME, REF_FLEX_LORA_NAME, extra_loras)
+    if attention:
+        nodes["attention"] = {
+            "class_type": "AttentionBackendOverride",
+            "inputs": {"model": model_ref, "backend": attention},
+        }
+        model_ref = ["attention", 0]
+
+    r2v_inputs: dict = {
+        "clip": ["clip_loader", 0],
+        "vae": ["vae_loader_video", 0],
+        "audio_vae": ["vae_loader_audio", 0],
+        "prompt": prompt,
+        "width": width,
+        "height": height,
+        "length": length,
+        "ref_image_size": ref_image_size,
+    }
+    for i, name in enumerate(ref_image_names):
+        node_id = f"load_ref_{i}"
+        nodes[node_id] = {"class_type": "LoadImage",
+                          "inputs": {"image": name}}
+        r2v_inputs[ref_input_key(i)] = [node_id, 0]
+    nodes["h3"] = {"class_type": "MiniMaxH3ReferenceToVideo",
+                   "inputs": r2v_inputs}
+
+    apply_inputs: dict = {
+        "conditioning": ["h3", 0],
+        "latent": ["h3", 1],
+        "snap_window_down_to_available": False,
+        "freeze_audio": False,
+        "masked_audio_feather": 8,
+        "audio_denoise": 0.0,
+    }
+    if action == "extend":
+        # The loader's convenience pin grid-shifts an off-grid tail
+        # to the nearest latent-grade cut itself.
+        nodes["load_parent"] = {
+            "class_type": OBVPM_LOAD_NODE,
+            "inputs": {
+                "clip": parent_clip,
+                "create_pins": "extend (pin tail)",
+                "pin_window": str(pin_window),
+            },
+        }
+        apply_inputs["pin_specs"] = ["load_parent", 1]
+    elif action == "bridge":
+        nodes["load_left"] = {
+            "class_type": OBVPM_LOAD_NODE,
+            "inputs": {"clip": left_clip, "create_pins": "none",
+                       "pin_window": str(pin_window)},
+        }
+        nodes["load_right"] = {
+            "class_type": OBVPM_LOAD_NODE,
+            "inputs": {"clip": right_clip, "create_pins": "none",
+                       "pin_window": str(pin_window)},
+        }
+        # Explicit at_frame cuts, pre-shifted by the handler onto
+        # the 17-frame latent grid (a right take made by extending
+        # has a 39-frame pinned head, so its head window cannot
+        # start at delivered frame 0).
+        nodes["pin_left"] = _obvpm_pin_spec(
+            ["load_left", 0], "at_frame", "before", pin_window,
+            take_from_frame=bridge_left_cut or 0)
+        nodes["pin_right"] = _obvpm_pin_spec(
+            ["load_right", 0], "at_frame", "after", pin_window,
+            upstream_ref=["pin_left", 0],
+            take_from_frame=bridge_right_cut or pin_window)
+        apply_inputs["pin_specs"] = ["pin_right", 0]
+    nodes["apply_pins"] = {"class_type": OBVPM_APPLY_PINS_NODE,
+                           "inputs": apply_inputs}
+
+    nodes["noise"] = {"class_type": "RandomNoise",
+                      "inputs": {"noise_seed": seed}}
+    nodes["sampler_select"] = {"class_type": "KSamplerSelect",
+                               "inputs": {"sampler_name": "lcm"}}
+    nodes["scheduler"] = {"class_type": "ManualSigmas",
+                          "inputs": {"sigmas": FLEX_SIGMAS}}
+    nodes["guider"] = {
+        "class_type": "BasicGuider",
+        "inputs": {"model": model_ref,
+                   "conditioning": ["apply_pins", 0]},
+    }
+    nodes["sampler"] = {
+        "class_type": "SamplerCustomAdvanced",
+        "inputs": {
+            "noise": ["noise", 0],
+            "guider": ["guider", 0],
+            "sampler": ["sampler_select", 0],
+            "sigmas": ["scheduler", 0],
+            "latent_image": ["apply_pins", 1],
+        },
+    }
+    nodes["vae_decode"] = {
+        "class_type": "VAEDecode",
+        "inputs": {"samples": ["sampler", 0],
+                   "vae": ["vae_loader_video", 0]},
+    }
+    save_inputs: dict = {
+        "samples": ["sampler", 0],
+        "images": ["vae_decode", 0],
+        "base_folder": base_folder,
+        "filename_prefix": filename_prefix,
+        "crf": 19,
+        # Minimal mode has no upscale/refine, so the conditioning
+        # cache (.cond) is not stored; it can be enabled later
+        # without changing the take pair format.
+        "save_conditioning": False,
+        "pins": ["apply_pins", 2],
+        "metadata": metadata_json,
+    }
+    if not mute:
+        nodes["vae_decode_audio"] = {
+            "class_type": "VAEDecodeAudio",
+            "inputs": {"samples": ["sampler", 0],
+                       "vae": ["vae_loader_audio", 0]},
+        }
+        save_inputs["audio"] = ["vae_decode_audio", 0]
+    nodes[OBVPM_OUTPUT_NODE_ID] = {
+        "class_type": OBVPM_SAVE_NODE,
+        "inputs": save_inputs,
+    }
+    return nodes
+
+
+def build_obvpm_assemble_workflow(
+    clip_paths: list[str],
+    filename_prefix: str,
+    crf: int = 19,
+) -> dict:
+    """Assemble selected takes into one MP4 by smart-cut.
+
+    `clip_paths` are output-relative MP4 paths with sidecars beside
+    them; seam cuts are derived from the sidecars by the node."""
+    return {
+        OBVPM_ASSEMBLE_OUTPUT_NODE_ID: {
+            "class_type": OBVPM_ASSEMBLE_NODE,
+            "inputs": {
+                "sequence": "\n".join(clip_paths),
+                "filename_prefix": filename_prefix,
+                "crf": crf,
+            },
+        }
+    }

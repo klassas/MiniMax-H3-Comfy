@@ -1,7 +1,9 @@
 """S3-compatible object storage upload."""
 
+import json
 import logging
 import os
+import struct
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -10,7 +12,8 @@ import boto3
 from botocore.config import Config as BotoConfig
 
 from src import config
-from src.errors import UploadError
+from src.errors import DownloadError, UploadError
+from src.security import validate_url
 
 logger = logging.getLogger("minimax-h3-comfy")
 
@@ -90,6 +93,141 @@ def upload_video(
     logger.info("Upload complete: %s", url)
     return url
 
+
+def _object_url(client, bucket: str, key: str,
+                public: bool, ttl_seconds: int) -> str:
+    if public and config.S3_PUBLIC_BASE_URL:
+        return f"{config.S3_PUBLIC_BASE_URL.rstrip('/')}/{key}"
+    if not public and ttl_seconds > 0:
+        try:
+            return client.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": bucket, "Key": key},
+                ExpiresIn=ttl_seconds,
+            )
+        except Exception as e:
+            raise UploadError(
+                f"Failed to generate presigned URL: {e}",
+                hint="Check S3 credentials and permissions.",
+            )
+    if config.S3_ENDPOINT:
+        return f"{config.S3_ENDPOINT.rstrip('/')}/{bucket}/{key}"
+    return f"https://{bucket}.s3.{config.S3_REGION}.amazonaws.com/{key}"
+
+
+def upload_obvpm_file(
+    local_path: str,
+    bucket: str,
+    prefix: str,
+    project_id: str,
+    take_id: str,
+    filename: str,
+    public: bool = True,
+    ttl_seconds: int = 0,
+) -> str:
+    """Upload one OBVPM take file (MP4 or .mctx.safetensors) under a
+    stable project/take key and return its URL. The pair must stay
+    byte-identical to what OBVPM saved: the sidecar hash-verifies
+    against the MP4, so neither file is ever re-encoded here."""
+    if not bucket:
+        raise UploadError(
+            "No S3 bucket configured.",
+            hint="Set S3_BUCKET_DEFAULT or pass output.bucket in the request.",
+        )
+    key = f"{prefix}obvpm/{project_id}/{take_id}/{filename}"
+    content_type = (
+        "video/mp4" if filename.endswith(".mp4")
+        else "application/octet-stream"
+    )
+    client = _get_s3_client()
+    logger.info(
+        "Uploading OBVPM %s (%.1f MB) -> s3://%s/%s",
+        local_path, os.path.getsize(local_path) / (1024 * 1024),
+        bucket, key)
+    try:
+        client.upload_file(
+            Filename=local_path,
+            Bucket=bucket,
+            Key=key,
+            ExtraArgs={"ContentType": content_type},
+        )
+    except Exception as e:
+        raise UploadError(
+            f"S3 upload failed: {e}",
+            hint="Check S3 credentials, bucket name, and network connectivity.",
+        )
+    return _object_url(client, bucket, key, public, ttl_seconds)
+
+
+def download_url_to_file(url: str, dest_path: str,
+                         max_bytes: int, label: str) -> str:
+    """Download an OBVPM take file (MP4/sidecar) to dest_path with a
+    hard size cap. The bytes are stored untouched — re-encoding the
+    MP4 would break its hash pairing with the sidecar."""
+    validate_url(url)
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    tmp = dest_path + ".part"
+    total = 0
+    try:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(
+                req, timeout=config.VIDEO_DOWNLOAD_TIMEOUT) as resp, \
+                open(tmp, "wb") as out:
+            declared = resp.headers.get("Content-Length")
+            if declared and int(declared) > max_bytes:
+                raise DownloadError(
+                    f"{label} is too large ({int(declared)} bytes).",
+                    hint=f"Limit is {max_bytes} bytes.")
+            while True:
+                chunk = resp.read(8 * 1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise DownloadError(
+                        f"{label} is too large (over {max_bytes} bytes).")
+                out.write(chunk)
+        if total == 0:
+            raise DownloadError(f"{label} downloaded as an empty file.")
+        os.replace(tmp, dest_path)
+    except DownloadError:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+    except Exception as e:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise DownloadError(
+            f"{label} download failed: {e}",
+            hint="Check the take URL is still reachable.")
+    logger.info("Downloaded %s (%.1f MB) -> %s",
+                label, total / (1024 * 1024), dest_path)
+    return dest_path
+
+
+def mctx_metadata(sidecar_path: str) -> dict:
+    """__metadata__ dict from a .mctx.safetensors header ({} when
+    unreadable). Safetensors layout: 8-byte little-endian header
+    length, then a JSON header carrying the OBVPM fields."""
+    try:
+        with open(sidecar_path, "rb") as f:
+            header_len = struct.unpack("<Q", f.read(8))[0]
+            if header_len <= 0 or header_len > 16 * 1024 * 1024:
+                return {}
+            header = json.loads(f.read(header_len))
+        meta = header.get("__metadata__") or {}
+        return meta if isinstance(meta, dict) else {}
+    except Exception:
+        return {}
+
+
+def mctx_delivered_frames(sidecar_path: str) -> int | None:
+    """delivered_frames from a .mctx.safetensors header, or None."""
+    try:
+        return int(mctx_metadata(sidecar_path)["delivered_frames"])
+    except Exception:
+        return None
 
 def _download_one_lora(key: str, dest_dir: str) -> str:
     """Fetch one LoRA object from the default bucket into dest_dir.

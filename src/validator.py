@@ -8,9 +8,11 @@ already has to reproduce the same `17n + 5` grid math for the ComfyUI node
 graph and the two must never drift apart.
 """
 
+import re
+
 from src import config
 from src.errors import ValidationError
-from src.workflow import frame_length
+from src.workflow import frame_length, obvpm_raw_frames
 
 
 def _validate_image_source(inp: dict, url_key: str, b64_key: str) -> bool:
@@ -225,6 +227,83 @@ def _normalize_long_segments(raw) -> list[dict]:
     return out
 
 
+_OBVPM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+
+
+def _obvpm_pair(raw, field: str) -> dict:
+    if not isinstance(raw, dict):
+        raise ValidationError(
+            f"obvpm.{field} must be an object with video_url and mctx_url.")
+    video_url = raw.get("video_url")
+    mctx_url = raw.get("mctx_url")
+    for name, value in (("video_url", video_url), ("mctx_url", mctx_url)):
+        if not isinstance(value, str) or not value.startswith(
+                ("http://", "https://")):
+            raise ValidationError(
+                f"obvpm.{field}.{name} must be an http(s) URL.")
+    return {"video_url": video_url, "mctx_url": mctx_url}
+
+
+def _normalize_obvpm(raw) -> dict | None:
+    """obvpm -> normalized minimal-mode job, or None for a plain job.
+
+    Actions: root (first segment), extend (parent pair), bridge
+    (left+right pairs, redo a middle segment), assemble (sequence
+    of pairs -> one MP4). Take pairs are the exact MP4 +
+    .mctx.safetensors URLs a previous OBVPM job returned."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValidationError("obvpm must be a JSON object.")
+    action = raw.get("action")
+    if action not in ("root", "extend", "bridge", "assemble"):
+        raise ValidationError(
+            "obvpm.action must be root, extend, bridge or assemble.",
+            hint=f"You sent action={action!r}.")
+    project_id = raw.get("project_id") or "project"
+    take_id = raw.get("take_id") or "take"
+    for name, value in (("project_id", project_id), ("take_id", take_id)):
+        if not isinstance(value, str) or not _OBVPM_ID_RE.match(value):
+            raise ValidationError(
+                f"obvpm.{name} must be 1-80 letters, digits, '-' or '_'.")
+    pin_window = raw.get("pin_window", config.OBVPM_PIN_WINDOW)
+    if pin_window != config.OBVPM_PIN_WINDOW:
+        raise ValidationError(
+            f"obvpm.pin_window must be {config.OBVPM_PIN_WINDOW} "
+            "in minimal mode.",
+            hint="Masked pins are only legal on the shared AV grid.")
+    out = {
+        "action": action,
+        "project_id": project_id,
+        "take_id": take_id,
+        "pin_window": pin_window,
+        "parent": None,
+        "left": None,
+        "right": None,
+        "sequence": [],
+    }
+    if action == "extend":
+        out["parent"] = _obvpm_pair(raw.get("parent"), "parent")
+    elif action == "bridge":
+        out["left"] = _obvpm_pair(raw.get("left"), "left")
+        out["right"] = _obvpm_pair(raw.get("right"), "right")
+    elif action == "assemble":
+        sequence = raw.get("sequence")
+        if not isinstance(sequence, list) or len(sequence) < 2:
+            raise ValidationError(
+                "obvpm.sequence must contain at least 2 takes.")
+        if len(sequence) > config.OBVPM_MAX_SEQUENCE:
+            raise ValidationError(
+                f"obvpm.sequence accepts at most "
+                f"{config.OBVPM_MAX_SEQUENCE} takes.",
+                hint=f"You sent {len(sequence)}.")
+        out["sequence"] = [
+            _obvpm_pair(item, f"sequence[{i}]")
+            for i, item in enumerate(sequence)
+        ]
+    return out
+
+
 def validate_input(inp: dict) -> dict:
     """Validate and normalize job input. Returns a cleaned dict with defaults applied."""
     if not isinstance(inp, dict):
@@ -277,10 +356,28 @@ def validate_input(inp: dict) -> dict:
         raise ValidationError("interpolate must be a boolean.")
     interpolate_ignored = False
 
+    obvpm = _normalize_obvpm(inp.get("obvpm"))
+    if obvpm is not None:
+        if config.WORKER_MODE != "r2v" or not config.OBVPM_ENABLED:
+            raise ValidationError(
+                "obvpm requires the dedicated OBVPM endpoint.",
+                hint="WORKER_MODE=r2v, SPEED_LORA=flex, OBVPM_ENABLED=1.")
+        if ref_videos:
+            raise ValidationError(
+                "obvpm minimal mode does not take ref_videos.",
+                hint="Continuity comes from the take sidecar, "
+                     "identity from ref_images.")
+        if long_segments or interpolate:
+            raise ValidationError(
+                "obvpm cannot combine with long_segments/interpolate.",
+                hint="OBVPM segments are generated one take at a time.")
+
     prompt = inp.get("prompt", "")
     if not isinstance(prompt, str):
         raise ValidationError("prompt must be a string.")
     prompt = prompt.strip()
+    if not prompt and obvpm is not None and obvpm["action"] == "assemble":
+        prompt = "assemble"
     if not prompt:
         raise ValidationError(
             "prompt is required.",
@@ -327,6 +424,15 @@ def validate_input(inp: dict) -> dict:
         )
 
     num_frames = frame_length(seconds, fps)
+    if obvpm is not None and obvpm["action"] != "assemble":
+        pin_count = {"root": 0, "extend": 1, "bridge": 2}[obvpm["action"]]
+        raw_frames = obvpm_raw_frames(
+            seconds, pin_count, obvpm["pin_window"])
+        if raw_frames > 362:
+            raise ValidationError(
+                "obvpm segment is too long with its pinned context.",
+                hint="Shorten seconds; raw length must stay within "
+                     "the model's 362-frame ceiling.")
 
     turbo = None
     ref_image_size = "match"
@@ -482,6 +588,7 @@ def validate_input(inp: dict) -> dict:
         "long_segments_ignored": long_segments_ignored,
         "interpolate": interpolate,
         "interpolate_ignored": interpolate_ignored,
+        "obvpm": obvpm,
         "attention": attention,
         "video_vae": video_vae,
         "ignored_params": ignored,

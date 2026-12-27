@@ -97,6 +97,24 @@ if WORKER_MODE not in ("i2v", "r2v"):
 # turbo "can barely apply references" — faces and poses drift — so fidelity
 # wins over speed unless the caller opts in.
 R2V_TURBO_DEFAULT = _env_bool("R2V_TURBO_DEFAULT", "0")
+
+# OBVPM minimal mode (2026-12-27): a dedicated Ref2VA + Flex endpoint
+# serves stateful takes (root / extend / bridge / assemble) through
+# comfyui-obvpm-timeline. It is deliberately deploy-time gated: the
+# OBVPM pack must not share a ComfyUI session with PrefixStream,
+# whose PackedLayout patch OBVPM refuses, so node_packs installs a
+# different pack set when this is on. Legacy endpoints leave it off
+# and keep the current long-chain behaviour byte-for-byte.
+OBVPM_ENABLED = _env_bool("OBVPM_ENABLED", "0")
+# Masked pins are only legal on the shared AV grid; 39 frames is the
+# pack's everyday window and the only minimal-mode choice for now.
+OBVPM_PIN_WINDOW = 39
+OBVPM_MAX_SEQUENCE = int(os.getenv("OBVPM_MAX_SEQUENCE", "12"))
+OBVPM_MAX_VIDEO_BYTES = int(os.getenv(
+    "OBVPM_MAX_VIDEO_BYTES", str(500 * 1024 * 1024)))
+OBVPM_MAX_MCTX_BYTES = int(os.getenv(
+    "OBVPM_MAX_MCTX_BYTES", str(256 * 1024 * 1024)))
+
 MAX_REF_IMAGES = 9          # MiniMaxH3ReferenceToVideo's ref_images max
 MAX_REF_VIDEOS = 3          # MiniMaxH3ReferenceToVideo's ref_videos max
 REF_IMAGE_SIZES = ("match", "max")
@@ -130,6 +148,8 @@ def model_tag(turbo: bool | None = None) -> str:
     parts = [MODEL_TAG]
     if WORKER_MODE == "r2v":
         parts.append("r2v")
+        if OBVPM_ENABLED:
+            parts.append("obvpm")
         if turbo:
             parts.append(
                 "flex-6step" if SPEED_LORA == "flex" else "turbo-8step"

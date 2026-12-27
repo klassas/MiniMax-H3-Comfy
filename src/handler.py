@@ -16,9 +16,13 @@ deployment serves Reference-to-Video (ref2va) instead: every job takes up
 to 9 `ref_images` and no keyframes.
 """
 
+import glob
 import io
+import json
 import logging
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,13 +37,21 @@ from src.comfy_client import ComfyClient, ComfyError, new_client_id
 from src.errors import InferenceError, ValidationError, format_error
 from src.image import fetch_image, fetch_last_image, fetch_ref_images, fetch_ref_videos, preprocess_image
 from src.model_link import ModelLinkError, link_model_cache
-from src.node_packs import PACK_FRAME_INTERPOLATION, PACK_PREFIX_STREAM, ensure_node_packs
-from src.storage import download_dyn_loras, download_extra_loras, download_speed_lora, upload_video
+from src.node_packs import (
+    PACK_FRAME_INTERPOLATION, PACK_OBVPM_TIMELINE, PACK_PREFIX_STREAM,
+    ensure_node_packs,
+)
+from src.storage import (
+    download_dyn_loras, download_extra_loras, download_speed_lora,
+    download_url_to_file, mctx_delivered_frames, mctx_metadata,
+    upload_obvpm_file, upload_video,
+)
 from src.validator import validate_input
 from src.workflow import (
-    OUTPUT_NODE_ID, VAE_VIDEO_FILES, add_interpolation, build_chain_segment_workflow,
-    build_r2v_workflow, build_stitch_workflow, build_workflow, context_frames_for,
-    frame_length,
+    FLEX_STEPS, OUTPUT_NODE_ID, VAE_VIDEO_FILES, add_interpolation,
+    build_chain_segment_workflow, build_obvpm_assemble_workflow,
+    build_obvpm_workflow, build_r2v_workflow, build_stitch_workflow,
+    build_workflow, context_frames_for, frame_length, obvpm_raw_frames,
 )
 
 logging.basicConfig(
@@ -94,7 +106,8 @@ def _boot_comfy_bg() -> None:
         # them. A failed fetch never blocks boot (legacy jobs do not
         # need the packs); _run_job checks _NODE_PACKS per job.
         _NODE_PACKS = ensure_node_packs(
-            os.path.join(config.COMFY_DIR, "custom_nodes")
+            os.path.join(config.COMFY_DIR, "custom_nodes"),
+            obvpm_enabled=config.OBVPM_ENABLED,
         )
         for _pack, _ok in _NODE_PACKS.items():
             logger.info(
@@ -213,9 +226,325 @@ def _prepare_ref_videos(params, job_id: str) -> list[str]:
     ]
 
 
+# -- OBVPM minimal mode --------------------------------------------------------
+#
+# One take per job. The app owns project/segment state; the worker is
+# stateless between jobs: a take pair (MP4 + .mctx.safetensors) is
+# uploaded to the bucket and its URLs returned, and the next job
+# downloads the pair(s) it continues from into ComfyUI's output
+# folder, where OBVPM's loaders hash-verify them. Neither file is
+# ever re-encoded in transit.
+
+def _obvpm_job_dir(job_id: str) -> tuple[str, str]:
+    """(absolute dir, output-relative prefix) for this job's takes."""
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", job_id)[:80] or "job"
+    rel = f"obvpm_jobs/{safe}"
+    return os.path.join(config.COMFY_DIR, "output", rel), rel
+
+
+def _download_obvpm_pair(pair: dict, job_dir: str, rel: str,
+                         name: str) -> str:
+    """Download one take pair beside each other; return the
+    output-relative MP4 path OBVPM loaders/sequence lines take."""
+    download_url_to_file(
+        pair["video_url"], os.path.join(job_dir, f"{name}.mp4"),
+        config.OBVPM_MAX_VIDEO_BYTES, f"OBVPM take {name} video")
+    download_url_to_file(
+        pair["mctx_url"],
+        os.path.join(job_dir, f"{name}.mctx.safetensors"),
+        config.OBVPM_MAX_MCTX_BYTES, f"OBVPM take {name} sidecar")
+    return f"{rel}/{name}.mp4"
+
+
+
+
+
+def _obvpm_bridge_cuts(left_sidecar: str, right_sidecar: str,
+                       pin_window: int) -> tuple[int, int]:
+    """Latent-grade cut frames for a bridge redo.
+
+    PinSpec's explicit cuts are refused off the 17-frame grid, and a
+    take made by extending carries a pinned head, so neither side
+    can blindly pin its delivered edge. Left: the latest window end
+    at or before its delivered end whose raw start is on-grid.
+    Right: the earliest window start at or after its delivered
+    start whose raw start is on-grid (the assembly then enters the
+    right take at that shifted join, per its recorded recipe)."""
+    def _ints(path):
+        meta = mctx_metadata(path)
+        return (int(meta.get("delivered_frames") or 0),
+                int(meta.get("pinned_head_frames") or 0),
+                int(meta.get("pinned_tail_frames") or 0))
+    l_delivered, l_head, _l_tail = _ints(left_sidecar)
+    r_delivered, r_head, r_tail = _ints(right_sidecar)
+    left_cut = None
+    for cut in range(l_delivered, 0, -1):
+        if (l_head + cut - pin_window) % 17 == 0 and \
+                l_head + cut >= pin_window:
+            left_cut = cut
+            break
+    right_cut = None
+    for start in range(0, r_delivered + r_tail - pin_window + 1):
+        if (r_head + start) % 17 == 0:
+            right_cut = start + pin_window
+            break
+    if left_cut is None or right_cut is None:
+        raise InferenceError(
+            "Could not place bridge pins on the latent grid.",
+            hint="The neighbouring takes may be too short to redo "
+                 "the segment between them.")
+    return left_cut, right_cut
+
+def _find_obvpm_output(job_dir: str, stem: str,
+                       suffix: str) -> str:
+    """The file an OBVPM save/assemble node wrote in job_dir:
+    <stem>_NNNNN<suffix> with ComfyUI's counter appended."""
+    matches = sorted(glob.glob(os.path.join(job_dir, f"{stem}_*{suffix}")))
+    if not matches:
+        raise InferenceError(
+            f"OBVPM output {stem}_*{suffix} not found in {job_dir}.",
+            hint="Check the worker log for the OBVPM save node error.")
+    return matches[-1]
+
+
+def _run_obvpm_job(job_id: str, params: dict) -> dict:
+    obvpm = params["obvpm"]
+    action = obvpm["action"]
+    timings = {}
+
+    if not _NODE_PACKS.get(PACK_OBVPM_TIMELINE, False):
+        raise InferenceError(
+            "obvpm needs the comfyui-obvpm-timeline node pack, "
+            "which this worker could not fetch at boot.",
+            hint="Check the worker log for the pack download error, "
+                 "then restart the worker.")
+    if action != "assemble" and config.SPEED_LORA != "flex":
+        raise InferenceError(
+            "obvpm generation requires SPEED_LORA=flex on this endpoint.",
+            hint="Set SPEED_LORA=flex and restart the worker.")
+
+    job_dir, rel = _obvpm_job_dir(job_id)
+    os.makedirs(job_dir, exist_ok=True)
+    out_cfg = params["output"]
+    try:
+        if action == "assemble":
+            t0 = time.perf_counter()
+            clip_paths = []
+            delivered_total = 0
+            frames_known = True
+            for i, pair in enumerate(obvpm["sequence"]):
+                clip_paths.append(_download_obvpm_pair(
+                    pair, job_dir, rel, f"take_{i:02d}"))
+                frames = mctx_delivered_frames(os.path.join(
+                    job_dir, f"take_{i:02d}.mctx.safetensors"))
+                if frames is None:
+                    frames_known = False
+                else:
+                    delivered_total += frames
+            timings["preprocess_s"] = round(time.perf_counter() - t0, 3)
+
+            workflow = build_obvpm_assemble_workflow(
+                clip_paths, filename_prefix=f"{rel}/cut")
+            client_id = new_client_id()
+            t0 = time.perf_counter()
+            try:
+                prompt_id = _client.queue(workflow, client_id)
+                _client.wait_for_completion(
+                    prompt_id, client_id,
+                    config.COMFY_INFERENCE_TIMEOUT_S)
+            except ComfyError as e:
+                raise InferenceError(str(e))
+            timings["inference_s"] = round(time.perf_counter() - t0, 3)
+
+            cut_path = _find_obvpm_output(job_dir, "cut", ".mp4")
+            t0 = time.perf_counter()
+            video_url = upload_obvpm_file(
+                cut_path, out_cfg["bucket"], out_cfg["prefix"],
+                obvpm["project_id"], obvpm["take_id"], "cut.mp4",
+                public=out_cfg["public"],
+                ttl_seconds=out_cfg["ttl_seconds"])
+            timings["upload_s"] = round(time.perf_counter() - t0, 3)
+            timings["total_s"] = round(sum(timings.values()), 3)
+            frames = delivered_total if frames_known else 0
+            return {
+                "status": "completed",
+                "video_url": video_url,
+                "meta": {
+                    "mode": "r2v",
+                    "seconds": round(frames / params["fps"], 3)
+                               if frames else 0,
+                    "fps": params["fps"],
+                    "frames": frames,
+                    "seed": params["seed"],
+                    "steps": 0,
+                    "width": params["width"],
+                    "height": params["height"],
+                    "model": config.model_tag(True),
+                    "has_audio": not params["mute"],
+                    "obvpm": {
+                        "action": "assemble",
+                        "project_id": obvpm["project_id"],
+                        "take_id": obvpm["take_id"],
+                        "segment_count": len(clip_paths),
+                        "pin_window": obvpm["pin_window"],
+                    },
+                },
+                "timing": timings,
+            }
+
+        # root / extend / bridge: one generated take.
+        t0 = time.perf_counter()
+        ref_names = _prepare_ref_images(params, job_id)
+        parent_clip = left_clip = right_clip = None
+        bridge_left_cut = bridge_right_cut = None
+        if action == "extend":
+            parent_clip = _download_obvpm_pair(
+                obvpm["parent"], job_dir, rel, "parent")
+        elif action == "bridge":
+            left_clip = _download_obvpm_pair(
+                obvpm["left"], job_dir, rel, "left")
+            right_clip = _download_obvpm_pair(
+                obvpm["right"], job_dir, rel, "right")
+            bridge_left_cut, bridge_right_cut = _obvpm_bridge_cuts(
+                os.path.join(job_dir, "left.mctx.safetensors"),
+                os.path.join(job_dir, "right.mctx.safetensors"),
+                obvpm["pin_window"])
+        timings["preprocess_s"] = round(time.perf_counter() - t0, 3)
+
+        dyn_lora_names = []
+        if params["loras"]:
+            t0 = time.perf_counter()
+            dyn_lora_names = download_dyn_loras(
+                params["loras"],
+                os.path.join(config.COMFY_DIR, "models", "loras"))
+            timings["lora_fetch_s"] = round(time.perf_counter() - t0, 3)
+        extra_loras = [
+            (name, entry["strength"])
+            for name, entry in zip(dyn_lora_names, params["loras"])
+        ]
+        meta_loras = [
+            {"name": name, "strength": entry["strength"]}
+            for name, entry in zip(dyn_lora_names, params["loras"])
+        ]
+
+        seed = params["seed"]
+        if seed < 0:
+            import random
+            seed = random.randint(0, 2**32 - 1)
+
+        pin_count = {"root": 0, "extend": 1, "bridge": 2}[action]
+        raw_frames = obvpm_raw_frames(
+            params["seconds"], pin_count, obvpm["pin_window"])
+        delivered_frames = raw_frames - pin_count * obvpm["pin_window"]
+        metadata = json.dumps({
+            "obvpm_action": action,
+            "project_id": obvpm["project_id"],
+            "take_id": obvpm["take_id"],
+            "seed": seed,
+            "steps": FLEX_STEPS,
+            "ref_count": len(ref_names),
+        })
+        workflow = build_obvpm_workflow(
+            prompt=params["prompt"],
+            width=params["width"],
+            height=params["height"],
+            seconds=params["seconds"],
+            seed=seed,
+            ref_image_names=ref_names,
+            action=action,
+            parent_clip=parent_clip,
+            left_clip=left_clip,
+            right_clip=right_clip,
+            bridge_left_cut=bridge_left_cut,
+            bridge_right_cut=bridge_right_cut,
+            pin_window=obvpm["pin_window"],
+            extra_loras=extra_loras,
+            ref_image_size=params["ref_image_size"],
+            mute=params["mute"],
+            base_folder=rel,
+            filename_prefix="take",
+            metadata_json=metadata,
+            attention=config.ATTENTION_BACKENDS[params["attention"]],
+            video_vae=params["video_vae"],
+        )
+        client_id = new_client_id()
+        t0 = time.perf_counter()
+        try:
+            prompt_id = _client.queue(workflow, client_id)
+            _client.wait_for_completion(
+                prompt_id, client_id, config.COMFY_INFERENCE_TIMEOUT_S)
+        except ComfyError as e:
+            raise InferenceError(str(e))
+        timings["inference_s"] = round(time.perf_counter() - t0, 3)
+
+        take_mp4 = _find_obvpm_output(job_dir, "take", ".mp4")
+        take_mctx = take_mp4[:-len(".mp4")] + ".mctx.safetensors"
+        if not os.path.isfile(take_mctx):
+            raise InferenceError(
+                "OBVPM save wrote the MP4 but no .mctx.safetensors "
+                "sidecar beside it.",
+                hint="Check the worker log for the OBVPM save error.")
+        header_frames = mctx_delivered_frames(take_mctx)
+        if header_frames is not None:
+            delivered_frames = header_frames
+
+        t0 = time.perf_counter()
+        video_url = upload_obvpm_file(
+            take_mp4, out_cfg["bucket"], out_cfg["prefix"],
+            obvpm["project_id"], obvpm["take_id"], "take.mp4",
+            public=out_cfg["public"],
+            ttl_seconds=out_cfg["ttl_seconds"])
+        mctx_url = upload_obvpm_file(
+            take_mctx, out_cfg["bucket"], out_cfg["prefix"],
+            obvpm["project_id"], obvpm["take_id"],
+            "take.mctx.safetensors",
+            public=out_cfg["public"],
+            ttl_seconds=out_cfg["ttl_seconds"])
+        timings["upload_s"] = round(time.perf_counter() - t0, 3)
+        timings["total_s"] = round(sum(timings.values()), 3)
+
+        return {
+            "status": "completed",
+            "video_url": video_url,
+            "mctx_url": mctx_url,
+            "meta": {
+                "mode": "r2v",
+                "seconds": round(delivered_frames / params["fps"], 3),
+                "fps": params["fps"],
+                "frames": delivered_frames,
+                "seed": seed,
+                "steps": FLEX_STEPS,
+                "cfg_scale": params["cfg_scale"],
+                "width": params["width"],
+                "height": params["height"],
+                "model": config.model_tag(True),
+                "has_audio": not params["mute"],
+                "audio_sampling_rate": None if params["mute"] else 32000,
+                "attention": params["attention"],
+                "video_vae": params["video_vae"],
+                "loras": meta_loras,
+                "ref_count": len(ref_names),
+                "ref_image_size": params["ref_image_size"],
+                "obvpm": {
+                    "action": action,
+                    "project_id": obvpm["project_id"],
+                    "take_id": obvpm["take_id"],
+                    "raw_frames": raw_frames,
+                    "delivered_frames": delivered_frames,
+                    "pin_window": obvpm["pin_window"],
+                },
+            },
+            "timing": timings,
+        }
+    finally:
+        shutil.rmtree(job_dir, ignore_errors=True)
+
+
 # -- Single job ────────────────────────────────────────────────────────────────
 
 def _run_job(job_id: str, params: dict) -> dict:
+    if params.get("obvpm") is not None:
+        return _run_obvpm_job(job_id, params)
     timings = {}
     is_r2v = params["mode"] == "r2v"
 
@@ -614,6 +943,15 @@ def handler(job: dict) -> dict:
     Any FL2VA job may add "interpolate": true for RIFE 24 -> 48 fps
                   interpolation (ignored on R2V deployments, noted in
                   the job meta).
+    OBVPM take:   {"input": {"prompt": "...", "ref_images": [...],
+                  "obvpm": {"action": "root", "project_id": "...",
+                  "take_id": "..."}}} — dedicated endpoint only
+                  (WORKER_MODE=r2v, SPEED_LORA=flex, OBVPM_ENABLED=1).
+                  action extend adds "parent": {"video_url": ...,
+                  "mctx_url": ...} from a previous take; bridge adds
+                  "left"/"right" pairs; assemble takes "sequence":
+                  [pair, ...] and returns one stitched mp4.
+                  Generation returns video_url + mctx_url.
     Batch:        {"input": {"batch": [{...}, {...}], "resolution": "480p"}}
     Health:       {"input": {"op": "health"}}  (SERVE_MODE=api / Pod deploy path)
     """
