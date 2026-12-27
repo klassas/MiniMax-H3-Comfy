@@ -1057,6 +1057,18 @@ def _obvpm_pin_spec(mctx_ref: list, take_from: str, place: str,
     return {"class_type": OBVPM_PIN_SPEC_NODE, "inputs": inputs}
 
 
+def obvpm_steps(speed_lora: str, steps: int | None = None) -> int:
+    """Step count for an OBVPM take: the request's, else the R2V
+    default for the endpoint's speed LoRA."""
+    if steps is not None:
+        return steps
+    return (
+        FLEX_STEPS if speed_lora == "flex"
+        else R2V_TURBO_STEPS if speed_lora == "turbo"
+        else R2V_BASE_STEPS
+    )
+
+
 def build_obvpm_workflow(
     prompt: str,
     width: int,
@@ -1079,20 +1091,27 @@ def build_obvpm_workflow(
     metadata_json: str = "",
     attention: str | None = None,
     video_vae: str = "fp16",
+    speed_lora: str = "flex",
+    steps: int | None = None,
+    scheduler_name: str = "simple",
 ) -> dict:
     """Build one OBVPM take graph (root / extend / bridge).
 
     `parent_clip` / `left_clip` / `right_clip` are output-relative
     MP4 paths whose .mctx.safetensors sidecars sit beside them (the
     handler downloads each pair into ComfyUI's output folder first).
-    Flex is fixed: Ref2VA Flex LoRA + lcm + ManualSigmas, 6 steps,
-    with the caller's dynamic LoRAs chained after it."""
+    `speed_lora` follows the endpoint's SPEED_LORA exactly as R2V:
+    flex = Ref2VA Flex LoRA + lcm + ManualSigmas (6 steps), turbo =
+    Ref2V Turbo LoRA (8 steps), off = base schedule (20 steps).
+    The graph must never name a LoRA file the boot fetch did not
+    download for that setting."""
     pin_count = {"root": 0, "extend": 1, "bridge": 2}[action]
     length = obvpm_raw_frames(seconds, pin_count, pin_window)
 
     nodes = _shared_loaders(REF_UNET_NAME, video_vae)
     model_ref = _model_branch(
-        nodes, "flex", REF_LORA_NAME, REF_FLEX_LORA_NAME, extra_loras)
+        nodes, speed_lora, REF_LORA_NAME, REF_FLEX_LORA_NAME,
+        extra_loras)
     if attention:
         nodes["attention"] = {
             "class_type": "AttentionBackendOverride",
@@ -1166,10 +1185,25 @@ def build_obvpm_workflow(
 
     nodes["noise"] = {"class_type": "RandomNoise",
                       "inputs": {"noise_seed": seed}}
-    nodes["sampler_select"] = {"class_type": "KSamplerSelect",
-                               "inputs": {"sampler_name": "lcm"}}
-    nodes["scheduler"] = {"class_type": "ManualSigmas",
-                          "inputs": {"sigmas": FLEX_SIGMAS}}
+    if speed_lora == "flex":
+        nodes["sampler_select"] = {"class_type": "KSamplerSelect",
+                                   "inputs": {"sampler_name": "lcm"}}
+        nodes["scheduler"] = {"class_type": "ManualSigmas",
+                              "inputs": {"sigmas": FLEX_SIGMAS}}
+    else:
+        nodes["sampler_select"] = {
+            "class_type": "KSamplerSelect",
+            "inputs": {"sampler_name": "res_multistep"},
+        }
+        nodes["scheduler"] = {
+            "class_type": "BasicScheduler",
+            "inputs": {
+                "model": model_ref,
+                "scheduler": scheduler_name,
+                "steps": obvpm_steps(speed_lora, steps),
+                "denoise": 1.0,
+            },
+        }
     nodes["guider"] = {
         "class_type": "BasicGuider",
         "inputs": {"model": model_ref,

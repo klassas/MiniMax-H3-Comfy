@@ -48,10 +48,11 @@ from src.storage import (
 )
 from src.validator import validate_input
 from src.workflow import (
-    FLEX_STEPS, OUTPUT_NODE_ID, VAE_VIDEO_FILES, add_interpolation,
+    OUTPUT_NODE_ID, VAE_VIDEO_FILES, add_interpolation,
     build_chain_segment_workflow, build_obvpm_assemble_workflow,
     build_obvpm_workflow, build_r2v_workflow, build_stitch_workflow,
     build_workflow, context_frames_for, frame_length, obvpm_raw_frames,
+    obvpm_steps,
 )
 
 logging.basicConfig(
@@ -374,7 +375,7 @@ def _run_obvpm_job(job_id: str, params: dict) -> dict:
                     "steps": 0,
                     "width": params["width"],
                     "height": params["height"],
-                    "model": config.model_tag(True),
+                    "model": config.model_tag(config.SPEED_LORA != "off"),
                     "has_audio": not params["mute"],
                     "obvpm": {
                         "action": "assemble",
@@ -436,7 +437,7 @@ def _run_obvpm_job(job_id: str, params: dict) -> dict:
             "project_id": obvpm["project_id"],
             "take_id": obvpm["take_id"],
             "seed": seed,
-            "steps": FLEX_STEPS,
+            "steps": obvpm_steps(config.SPEED_LORA, params["steps"]),
             "ref_count": len(ref_names),
         })
         workflow = build_obvpm_workflow(
@@ -461,6 +462,9 @@ def _run_obvpm_job(job_id: str, params: dict) -> dict:
             metadata_json=metadata,
             attention=config.ATTENTION_BACKENDS[params["attention"]],
             video_vae=params["video_vae"],
+            speed_lora=config.SPEED_LORA,
+            steps=params["steps"],
+            scheduler_name=params["scheduler"],
         )
         client_id = new_client_id()
         t0 = time.perf_counter()
@@ -508,11 +512,11 @@ def _run_obvpm_job(job_id: str, params: dict) -> dict:
                 "fps": params["fps"],
                 "frames": delivered_frames,
                 "seed": seed,
-                "steps": FLEX_STEPS,
+                "steps": obvpm_steps(config.SPEED_LORA, params["steps"]),
                 "cfg_scale": params["cfg_scale"],
                 "width": params["width"],
                 "height": params["height"],
-                "model": config.model_tag(True),
+                "model": config.model_tag(config.SPEED_LORA != "off"),
                 "has_audio": not params["mute"],
                 "audio_sampling_rate": None if params["mute"] else 32000,
                 "attention": params["attention"],
