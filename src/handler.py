@@ -318,11 +318,6 @@ def _run_obvpm_job(job_id: str, params: dict) -> dict:
             "which this worker could not fetch at boot.",
             hint="Check the worker log for the pack download error, "
                  "then restart the worker.")
-    if action != "assemble" and config.SPEED_LORA != "flex":
-        raise InferenceError(
-            "obvpm generation requires SPEED_LORA=flex on this endpoint.",
-            hint="Set SPEED_LORA=flex and restart the worker.")
-
     job_dir, rel = _obvpm_job_dir(job_id)
     os.makedirs(job_dir, exist_ok=True)
     out_cfg = params["output"]
