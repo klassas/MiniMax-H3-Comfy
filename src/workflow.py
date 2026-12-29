@@ -467,6 +467,7 @@ def build_r2v_workflow(
     cache_mode: str = "native",
     save_latent_prefix: str | None = None,
     save_latent_index: int = 0,
+    unet_name: str = REF_UNET_NAME,
 ) -> dict:
     """Build the ComfyUI API-format prompt dict for one Reference-to-Video job.
 
@@ -493,7 +494,7 @@ def build_r2v_workflow(
     if speed_lora is None:
         speed_lora = "turbo" if turbo else "off"
 
-    nodes = _shared_loaders(REF_UNET_NAME, video_vae)
+    nodes = _shared_loaders(unet_name, video_vae)
     model_ref = _model_branch(
         nodes, speed_lora, REF_LORA_NAME, REF_FLEX_LORA_NAME,
         extra_loras,
@@ -1094,6 +1095,7 @@ def build_obvpm_workflow(
     speed_lora: str = "flex",
     steps: int | None = None,
     scheduler_name: str = "simple",
+    unet_name: str = REF_UNET_NAME,
 ) -> dict:
     """Build one OBVPM take graph (root / extend / bridge).
 
@@ -1108,7 +1110,7 @@ def build_obvpm_workflow(
     pin_count = {"root": 0, "extend": 1, "bridge": 2}[action]
     length = obvpm_raw_frames(seconds, pin_count, pin_window)
 
-    nodes = _shared_loaders(REF_UNET_NAME, video_vae)
+    nodes = _shared_loaders(unet_name, video_vae)
     model_ref = _model_branch(
         nodes, speed_lora, REF_LORA_NAME, REF_FLEX_LORA_NAME,
         extra_loras)

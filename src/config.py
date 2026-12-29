@@ -88,6 +88,17 @@ else:
 # download" state, and one endpoint serving both would swap a ~20 GB
 # diffusion model in and out of VRAM whenever requests alternate.
 WORKER_MODE = os.getenv("WORKER_MODE", "i2v").strip().lower()
+
+# Diffusion model filename for r2v-mode graphs. Default is the ref2va
+# checkpoint in fkyyy's r2v slim fork; the OBVPM hybrid endpoint sets
+# this to the hybrid file in its own Cached model repo
+# (klassas/minimax-h3-obvpm-hybrid-slim) so dialogue quality follows
+# the fl2va base while references still work. The named file must
+# exist under diffusion_models/ in the endpoint's Cached model repo.
+REF_UNET_NAME = os.getenv(
+    "REF_UNET_NAME",
+    "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+).strip()
 if WORKER_MODE not in ("i2v", "r2v"):
     raise ValueError(f"WORKER_MODE must be 'i2v' or 'r2v', got {WORKER_MODE!r}")
 

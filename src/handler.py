@@ -465,6 +465,7 @@ def _run_obvpm_job(job_id: str, params: dict) -> dict:
             speed_lora=config.SPEED_LORA,
             steps=params["steps"],
             scheduler_name=params["scheduler"],
+            unet_name=config.REF_UNET_NAME,
         )
         client_id = new_client_id()
         t0 = time.perf_counter()
@@ -661,6 +662,7 @@ def _run_job(job_id: str, params: dict) -> dict:
     else:
         workflow = build_workflow(
             speed_lora=config.SPEED_LORA,
+            unet_name=config.REF_UNET_NAME,
             first_frame_name=first_name,
             last_frame_name=last_name,
             extra_loras=extra_loras,
@@ -866,6 +868,7 @@ def _run_chain_job(
             seconds=seg["seconds"],
             seed=seed + i,
             speed_lora=config.SPEED_LORA,
+            unet_name=config.REF_UNET_NAME,
             steps=params["steps"],
             first_frame_name=first_name if i == 0 else None,
             last_frame_name=last_name if i == 0 else None,
