@@ -38,11 +38,13 @@ from src.errors import InferenceError, ValidationError, format_error
 from src.image import fetch_image, fetch_last_image, fetch_ref_images, fetch_ref_videos, preprocess_image
 from src.model_link import ModelLinkError, link_model_cache
 from src.node_packs import (
-    PACK_FRAME_INTERPOLATION, PACK_OBVPM_TIMELINE, PACK_PREFIX_STREAM,
+    PACK_FRAME_INTERPOLATION, PACK_LATENT_UPSCALER,
+    PACK_OBVPM_TIMELINE, PACK_PREFIX_STREAM,
     ensure_node_packs,
 )
 from src.storage import (
-    download_dyn_loras, download_extra_loras, download_speed_lora,
+    LATENT_UPSCALER_NAME, download_dyn_loras, download_extra_loras,
+    download_latent_upscaler, download_speed_lora,
     download_url_to_file, mctx_delivered_frames, mctx_metadata,
     upload_obvpm_file, upload_video,
 )
@@ -50,7 +52,8 @@ from src.validator import validate_input
 from src.workflow import (
     OUTPUT_NODE_ID, VAE_VIDEO_FILES, add_interpolation,
     build_chain_segment_workflow, build_obvpm_assemble_workflow,
-    build_obvpm_workflow, build_r2v_workflow, build_stitch_workflow,
+    build_obvpm_upscale_workflow, build_obvpm_workflow,
+    build_r2v_workflow, build_stitch_workflow,
     build_workflow, context_frames_for, frame_length, obvpm_raw_frames,
     obvpm_steps,
 )
@@ -110,6 +113,12 @@ def _boot_comfy_bg() -> None:
             os.path.join(config.COMFY_DIR, "custom_nodes"),
             obvpm_enabled=config.OBVPM_ENABLED,
         )
+        # Latent upscaler weights for the OBVPM upscale action.
+        # Non-fatal when missing: generation does not need them.
+        upscaler_name = download_latent_upscaler(os.path.join(
+            config.COMFY_DIR, "models", "latent_upscale_models"))
+        if upscaler_name:
+            logger.info("Latent upscaler ready: %s", upscaler_name)
         for _pack, _ok in _NODE_PACKS.items():
             logger.info(
                 "Node pack %s: %s", _pack,
@@ -257,7 +266,20 @@ def _download_obvpm_pair(pair: dict, job_dir: str, rel: str,
     return f"{rel}/{name}.mp4"
 
 
-
+def _download_obvpm_triplet(pair: dict, job_dir: str, rel: str,
+                            name: str) -> str:
+    """Download one take triplet (MP4 + .mctx + .cond) beside
+    each other; return the output-relative MP4 path. The .cond
+    must sit beside the MP4 under the pack's naming
+    (<stem>.cond.safetensors) for H3 Joint Conditioning to
+    find it."""
+    clip = _download_obvpm_pair(pair, job_dir, rel, name)
+    download_url_to_file(
+        pair["cond_url"],
+        os.path.join(job_dir, f"{name}.cond.safetensors"),
+        config.OBVPM_MAX_COND_BYTES,
+        f"OBVPM take {name} conditioning")
+    return clip
 
 
 def _obvpm_bridge_cuts(left_sidecar: str, right_sidecar: str,
@@ -323,14 +345,39 @@ def _run_obvpm_job(job_id: str, params: dict) -> dict:
     os.makedirs(job_dir, exist_ok=True)
     out_cfg = params["output"]
     try:
-        if action == "assemble":
+        if action in ("assemble", "upscale"):
+            if action == "upscale":
+                if not _NODE_PACKS.get(PACK_LATENT_UPSCALER, False):
+                    raise InferenceError(
+                        "obvpm upscale needs the "
+                        "Comfyui_Minimax_h3_latent_Upscaler node "
+                        "pack, which this worker could not fetch "
+                        "at boot.",
+                        hint="Check the worker log for the pack "
+                             "download error, then restart the "
+                             "worker.")
+                upscaler_path = os.path.join(
+                    config.COMFY_DIR, "models",
+                    "latent_upscale_models", LATENT_UPSCALER_NAME)
+                if not os.path.isfile(upscaler_path):
+                    raise InferenceError(
+                        "obvpm upscale needs the latent upscaler "
+                        f"weights ({LATENT_UPSCALER_NAME}), which "
+                        "this worker could not fetch at boot.",
+                        hint="Check the worker log for the "
+                             "download error, then restart the "
+                             "worker.")
             t0 = time.perf_counter()
             clip_paths = []
             delivered_total = 0
             frames_known = True
             for i, pair in enumerate(obvpm["sequence"]):
-                clip_paths.append(_download_obvpm_pair(
-                    pair, job_dir, rel, f"take_{i:02d}"))
+                if action == "upscale":
+                    clip_paths.append(_download_obvpm_triplet(
+                        pair, job_dir, rel, f"take_{i:02d}"))
+                else:
+                    clip_paths.append(_download_obvpm_pair(
+                        pair, job_dir, rel, f"take_{i:02d}"))
                 frames = mctx_delivered_frames(os.path.join(
                     job_dir, f"take_{i:02d}.mctx.safetensors"))
                 if frames is None:
@@ -339,8 +386,25 @@ def _run_obvpm_job(job_id: str, params: dict) -> dict:
                     delivered_total += frames
             timings["preprocess_s"] = round(time.perf_counter() - t0, 3)
 
-            workflow = build_obvpm_assemble_workflow(
-                clip_paths, filename_prefix=f"{rel}/cut")
+            if action == "upscale":
+                seed = params["seed"]
+                if seed < 0:
+                    import random
+                    seed = random.randint(0, 2**32 - 1)
+                workflow = build_obvpm_upscale_workflow(
+                    clip_paths,
+                    seed=seed,
+                    filename_prefix="upscale",
+                    base_folder=rel,
+                    target_megapixels=obvpm["target_megapixels"],
+                    refine_amount=obvpm["refine_amount"],
+                    unet_name=config.REF_UNET_NAME,
+                    attention=config.ATTENTION_BACKENDS[
+                        params["attention"]],
+                )
+            else:
+                workflow = build_obvpm_assemble_workflow(
+                    clip_paths, filename_prefix=f"{rel}/cut")
             client_id = new_client_id()
             t0 = time.perf_counter()
             try:
@@ -352,11 +416,13 @@ def _run_obvpm_job(job_id: str, params: dict) -> dict:
                 raise InferenceError(str(e))
             timings["inference_s"] = round(time.perf_counter() - t0, 3)
 
-            cut_path = _find_obvpm_output(job_dir, "cut", ".mp4")
+            stem = "upscale" if action == "upscale" else "cut"
+            cut_path = _find_obvpm_output(job_dir, stem, ".mp4")
             t0 = time.perf_counter()
             video_url = upload_obvpm_file(
                 cut_path, out_cfg["bucket"], out_cfg["prefix"],
-                obvpm["project_id"], obvpm["take_id"], "cut.mp4",
+                obvpm["project_id"], obvpm["take_id"],
+                f"{stem}.mp4",
                 public=out_cfg["public"],
                 ttl_seconds=out_cfg["ttl_seconds"])
             timings["upload_s"] = round(time.perf_counter() - t0, 3)
@@ -372,17 +438,23 @@ def _run_obvpm_job(job_id: str, params: dict) -> dict:
                     "fps": params["fps"],
                     "frames": frames,
                     "seed": params["seed"],
-                    "steps": 0,
+                    "steps": 10 if action == "upscale" else 0,
                     "width": params["width"],
                     "height": params["height"],
                     "model": config.model_tag(config.SPEED_LORA != "off"),
                     "has_audio": not params["mute"],
                     "obvpm": {
-                        "action": "assemble",
+                        "action": action,
                         "project_id": obvpm["project_id"],
                         "take_id": obvpm["take_id"],
                         "segment_count": len(clip_paths),
                         "pin_window": obvpm["pin_window"],
+                        **({
+                            "target_megapixels":
+                                obvpm["target_megapixels"],
+                            "refine_amount":
+                                obvpm["refine_amount"],
+                        } if action == "upscale" else {}),
                     },
                 },
                 "timing": timings,
@@ -500,6 +572,25 @@ def _run_obvpm_job(job_id: str, params: dict) -> dict:
             "take.mctx.safetensors",
             public=out_cfg["public"],
             ttl_seconds=out_cfg["ttl_seconds"])
+        # Conditioning cache for a later whole-sequence
+        # upscale/refine. The save node writes it beside the
+        # MP4 when save_conditioning is on; a missing file means
+        # this take simply cannot be refined later, so the job
+        # still succeeds and cond_url stays empty.
+        take_cond = take_mp4[:-len(".mp4")] + ".cond.safetensors"
+        cond_url = None
+        if os.path.isfile(take_cond):
+            cond_url = upload_obvpm_file(
+                take_cond, out_cfg["bucket"], out_cfg["prefix"],
+                obvpm["project_id"], obvpm["take_id"],
+                "take.cond.safetensors",
+                public=out_cfg["public"],
+                ttl_seconds=out_cfg["ttl_seconds"])
+        else:
+            logger.warning(
+                "OBVPM save wrote no .cond.safetensors beside %s; "
+                "this take cannot be upscaled/refined later.",
+                take_mp4)
         timings["upload_s"] = round(time.perf_counter() - t0, 3)
         timings["total_s"] = round(sum(timings.values()), 3)
 
@@ -507,6 +598,7 @@ def _run_obvpm_job(job_id: str, params: dict) -> dict:
             "status": "completed",
             "video_url": video_url,
             "mctx_url": mctx_url,
+            "cond_url": cond_url,
             "meta": {
                 "mode": "r2v",
                 "seconds": round(delivered_frames / params["fps"], 3),

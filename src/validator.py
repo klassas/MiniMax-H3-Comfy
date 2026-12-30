@@ -230,7 +230,7 @@ def _normalize_long_segments(raw) -> list[dict]:
 _OBVPM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 
 
-def _obvpm_pair(raw, field: str) -> dict:
+def _obvpm_pair(raw, field: str, require_cond: bool = False) -> dict:
     if not isinstance(raw, dict):
         raise ValidationError(
             f"obvpm.{field} must be an object with video_url and mctx_url.")
@@ -241,7 +241,26 @@ def _obvpm_pair(raw, field: str) -> dict:
                 ("http://", "https://")):
             raise ValidationError(
                 f"obvpm.{field}.{name} must be an http(s) URL.")
-    return {"video_url": video_url, "mctx_url": mctx_url}
+    out = {"video_url": video_url, "mctx_url": mctx_url}
+    cond_url = raw.get("cond_url")
+    if cond_url is not None:
+        if not isinstance(cond_url, str) or not cond_url.startswith(
+                ("http://", "https://")):
+            raise ValidationError(
+                f"obvpm.{field}.cond_url must be an http(s) URL.")
+        out["cond_url"] = cond_url
+    elif require_cond:
+        # The joint refine samples each clip under its saved
+        # conditioning; without the .cond there is nothing to
+        # condition on and the pack refuses the clip by name.
+        # Takes generated before conditioning was saved cannot
+        # be upscaled — fail here, before any GPU time is spent.
+        raise ValidationError(
+            f"obvpm.{field}.cond_url is required for upscale.",
+            hint="This take has no saved conditioning (.cond); "
+                 "only takes generated with conditioning saved "
+                 "can be upscaled/refined.")
+    return out
 
 
 def _normalize_obvpm(raw) -> dict | None:
@@ -249,16 +268,20 @@ def _normalize_obvpm(raw) -> dict | None:
 
     Actions: root (first segment), extend (parent pair), bridge
     (left+right pairs, redo a middle segment), assemble (sequence
-    of pairs -> one MP4). Take pairs are the exact MP4 +
-    .mctx.safetensors URLs a previous OBVPM job returned."""
+    of pairs -> one MP4), upscale (sequence of triplets ->
+    latent-upscaled, jointly refined MP4). Take pairs are the
+    exact MP4 + .mctx.safetensors URLs a previous OBVPM job
+    returned; upscale triplets add the take's .cond URL."""
     if raw is None:
         return None
     if not isinstance(raw, dict):
         raise ValidationError("obvpm must be a JSON object.")
     action = raw.get("action")
-    if action not in ("root", "extend", "bridge", "assemble"):
+    if action not in ("root", "extend", "bridge", "assemble",
+                      "upscale"):
         raise ValidationError(
-            "obvpm.action must be root, extend, bridge or assemble.",
+            "obvpm.action must be root, extend, bridge, assemble "
+            "or upscale.",
             hint=f"You sent action={action!r}.")
     project_id = raw.get("project_id") or "project"
     take_id = raw.get("take_id") or "take"
@@ -281,26 +304,58 @@ def _normalize_obvpm(raw) -> dict | None:
         "left": None,
         "right": None,
         "sequence": [],
+        "target_megapixels": config.OBVPM_UPSCALE_MEGAPIXELS,
+        "refine_amount": 0.2,
     }
     if action == "extend":
         out["parent"] = _obvpm_pair(raw.get("parent"), "parent")
     elif action == "bridge":
         out["left"] = _obvpm_pair(raw.get("left"), "left")
         out["right"] = _obvpm_pair(raw.get("right"), "right")
-    elif action == "assemble":
+    elif action in ("assemble", "upscale"):
         sequence = raw.get("sequence")
-        if not isinstance(sequence, list) or len(sequence) < 2:
+        # Assemble needs at least 2 takes to join; upscale can
+        # refine a single segment's work too.
+        min_takes = 2 if action == "assemble" else 1
+        if not isinstance(sequence, list) or \
+                len(sequence) < min_takes:
             raise ValidationError(
-                "obvpm.sequence must contain at least 2 takes.")
+                f"obvpm.sequence must contain at least "
+                f"{min_takes} take(s).")
         if len(sequence) > config.OBVPM_MAX_SEQUENCE:
             raise ValidationError(
                 f"obvpm.sequence accepts at most "
                 f"{config.OBVPM_MAX_SEQUENCE} takes.",
                 hint=f"You sent {len(sequence)}.")
         out["sequence"] = [
-            _obvpm_pair(item, f"sequence[{i}]")
+            _obvpm_pair(item, f"sequence[{i}]",
+                        require_cond=action == "upscale")
             for i, item in enumerate(sequence)
         ]
+        if action == "upscale":
+            megapixels = raw.get(
+                "target_megapixels",
+                config.OBVPM_UPSCALE_MEGAPIXELS)
+            if not isinstance(megapixels, (int, float)) or \
+                    not 0.25 <= float(megapixels) <= 4.0:
+                raise ValidationError(
+                    "obvpm.target_megapixels must be between "
+                    "0.25 and 4.0.",
+                    hint="2.0 turns 480p into roughly 1080p-class; "
+                         "the upscaler can only enlarge, so a "
+                         "target at or below the source size "
+                         "fails in the worker.")
+            out["target_megapixels"] = float(megapixels)
+            refine = raw.get("refine_amount", 0.2)
+            if not isinstance(refine, (int, float)) or \
+                    not 0.05 <= float(refine) <= 0.5:
+                raise ValidationError(
+                    "obvpm.refine_amount must be between "
+                    "0.05 and 0.5.",
+                    hint="0.2 is the pack's working value; higher "
+                         "redraws more detail but can change "
+                         "faces and motion.")
+            out["refine_amount"] = float(refine)
     return out
 
 
@@ -376,8 +431,9 @@ def validate_input(inp: dict) -> dict:
     if not isinstance(prompt, str):
         raise ValidationError("prompt must be a string.")
     prompt = prompt.strip()
-    if not prompt and obvpm is not None and obvpm["action"] == "assemble":
-        prompt = "assemble"
+    if not prompt and obvpm is not None and \
+            obvpm["action"] in ("assemble", "upscale"):
+        prompt = obvpm["action"]
     if not prompt:
         raise ValidationError(
             "prompt is required.",
@@ -424,7 +480,8 @@ def validate_input(inp: dict) -> dict:
         )
 
     num_frames = frame_length(seconds, fps)
-    if obvpm is not None and obvpm["action"] != "assemble":
+    if obvpm is not None and \
+            obvpm["action"] not in ("assemble", "upscale"):
         pin_count = {"root": 0, "extend": 1, "bridge": 2}[obvpm["action"]]
         raw_frames = obvpm_raw_frames(
             seconds, pin_count, obvpm["pin_window"])

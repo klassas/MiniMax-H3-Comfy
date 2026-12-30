@@ -1,145 +1,119 @@
-# MiniMax-H3 — RunPod Serverless Worker (ComfyUI 版)
+# MiniMax-H3 ワーカー（長尺チェーン＋フレーム補間つき）
 
-音声つき動画生成モデル [MiniMax H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) を、RunPod Serverless 上で API として動かすワーカーです。
+LoRA自在版（h3-dynlora-files）に、2つの機能を足した版です。
 
-ComfyUI 本体の MiniMax H3 ネイティブサポート（Comfy-Org/ComfyUI #15224、0.30.0+）と、Comfy-Org が配布している量子化済みチェックポイントを使います。ワーカーは handler の中で ComfyUI を別プロセスとして起動し、ワークフローを組み立てて投げます。クライアントには ComfyUI のノードグラフを見せず、`prompt` / `image_url` / `seconds` のような単純なフィールドだけを受け取ります。
+1. **長尺チェーン**：15秒の上限を超える動画を、部分をつないで1本で返します
+2. **フレーム補間**：24fpsの動画を48fpsになめらかにします
 
-- T2V（テキストから）、I2V（先頭・終端フレームを指定）、R2V（参照画像最大 9 枚）
-- 映像と音声（32kHz ステレオ）を同時に生成し、音声つき mp4 を S3 互換ストレージにアップロードして URL を返す
-- モデルの重みは Docker イメージに入れず、RunPod の Model Cache から読む
+今までの使い方（普通の生成・LoRA自在・R2V）は何も変わりません。新しい項目を送らなければ、今までと完全に同じ動きをします。
 
-リクエストとレスポンスの形は [`API.md`](API.md) を参照してください。
+## 送り方（アプリ側の約束）
 
-## モデル（Model Cache 用の痩せフォーク）
+### 長尺チェーン
 
-`Comfy-Org/MiniMax-H3`（447 GB）は Model Cache にそのまま載らないため、必要なファイルだけを抜き出したリポジトリを用意しています。
+今までの項目に加えて、`long_segments` を送ります。
 
-| 用途 | リポジトリ | サイズ |
-| --- | --- | ---: |
-| T2V / I2V | [`fkyyy/MiniMax-H3-comfy-slim`](https://huggingface.co/fkyyy/MiniMax-H3-comfy-slim) | 約 41 GB |
-| R2V | [`fkyyy/MiniMax-H3-comfy-r2v-slim`](https://huggingface.co/fkyyy/MiniMax-H3-comfy-r2v-slim) | 約 41 GB |
-
-T2V / I2V 用の中身:
-
-| ファイル | サイズ |
-| --- | ---: |
-| `diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors` | 19.53 GB |
-| `text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` | 14.61 GB |
-| `vae/minimax_h3_video_vae_fp16.safetensors` | 4.85 GB |
-| `vae/minimax_h3_video_vae_int8_convrot.safetensors`（`video_vae: "int8"` 用） | 2.62 GB |
-| `vae/minimax_h3_audio_vae_fp32.safetensors` | 0.56 GB |
-| `loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors`（8 ステップ蒸留 LoRA） | 1.82 GB |
-
-R2V 用は、本体が `minimax_h3_ref2va_pruned_int8_convrot.safetensors` に、LoRA が `minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors` に替わり、テキストエンコーダと VAE は共通です。
-
-> **注意:** 上の公開リポジトリは、今後もずっと公開し続けることを保証するものではありません。予告なく非公開・削除・内容の変更をする場合があります。長く安定して使いたい場合は、[`tools/make_comfy_slim_fork.py`](tools/make_comfy_slim_fork.py) で自分の Hugging Face アカウントに同じ構成のリポジトリを作り、そちらを使ってください。
->
-> ```sh
-> pip install -U huggingface_hub hf_transfer
-> export HF_TOKEN=hf_...   # 書き込み権限のあるトークン
-> python tools/make_comfy_slim_fork.py --dst <your-hf-name>/MiniMax-H3-comfy-slim --public
-> python tools/make_comfy_slim_fork.py --workflow r2v --dst <your-hf-name>/MiniMax-H3-comfy-r2v-slim --public
-> ```
->
-> 1 ファイルずつダウンロード→アップロード→削除するので、ローカルのディスクは最大のファイル 1 つ分（約 20 GB）あれば足ります。
-
-## デプロイ
-
-### T2V / I2V エンドポイント
-
-1. RunPod コンソールで `Serverless → New Endpoint → GitHub Repo` を選び、このリポジトリを接続します（Branch: `main`、Dockerfile: `./Dockerfile`）。
-2. 次のように設定します。
-   - GPU: H100 80GB（CUDA 13.0 に対応したドライバのもの。PyTorch の cu130 版を使うため）
-   - Model: `fkyyy/minimax-h3-comfy-slim`（**小文字で入力**。下の「Model 欄は小文字で」を参照）
-   - Container Disk: 20 GB
-   - Execution Timeout: 1800 秒以上（最初のジョブはモデルの読み込みが乗るため）
-   - Max Workers: 1、Active Workers: 0
-   - Data Center: 米国・EU・英国・韓国を外す（下の「ライセンス」を参照）
-   - 環境変数: 下の表の `S3_*` 一式
-3. Model Cache のダウンロードが終わると使えるようになります。
-
-### R2V エンドポイント
-
-同じイメージで、もう 1 つエンドポイントを作ります。違うのは次の 2 点だけです。
-
-- Model: `fkyyy/minimax-h3-comfy-r2v-slim`
-- 環境変数: `WORKER_MODE=r2v`
-
-R2V は I2V より時間がかかるため、`COMFY_INFERENCE_TIMEOUT_S` の既定は 1800 秒です。エンドポイントの Execution Timeout もそれ以上にしてください。
-
-### Model 欄は小文字で
-
-Model Cache は、Model 欄に入力した文字列そのままでキャッシュのフォルダ名を作ります。Hugging Face 上の表記（大文字混在）で入力すると、ワーカーがキャッシュを見つけられないことがあります。Model 欄は小文字にし、自分のフォークを使う場合は環境変数 `HF_REPO` にも同じ小文字の名前を設定してください。
-
-また、Model Cache は Model 欄を設定した時点のリポジトリを取り込み、同じ名前を入れ直しても取り直しません。自分でフォークを作る場合は、アップロードが全部終わってからエンドポイントを作ってください。
-
-## 環境変数
-
-| 変数 | 既定値 | 説明 |
-| --- | --- | --- |
-| `S3_ENDPOINT` | — | S3 互換ストレージのエンドポイント（R2 / B2 など。AWS S3 なら空） |
-| `S3_REGION` | `auto` | リージョン |
-| `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` | — | アップロード用の認証情報 |
-| `S3_BUCKET_DEFAULT` | — | アップロード先のバケット |
-| `S3_PUBLIC_BASE_URL` | — | 動画の公開 URL のベース（R2 の公開ドメインなど）。未設定だと、返る URL がブラウザで開けないことがあります |
-| `WORKER_MODE` | `i2v` | `i2v`（T2V / I2V）または `r2v` |
-| `HF_REPO` | モードに応じた公開フォーク | Model 欄と同じ、小文字のリポジトリ名 |
-| `MAX_SECONDS` | `10` | 受け付ける最大の秒数（モデルの上限は 15） |
-| `MIN_SECONDS` | `5` | 受け付ける最小の秒数（1 以上）。モデルの学習範囲は 5〜15 秒で、5 未満は範囲外の実験用。品質は保証されません |
-| `TURBO_MODE` | `1` | I2V / T2V で 8 ステップ蒸留 LoRA を使う |
-| `DEFAULT_STEPS` | `4`（Turbo 時） | `steps` を省略したときのステップ数 |
-| `R2V_TURBO_DEFAULT` | `0` | R2V で `turbo` を省略したときの値 |
-| `ATTENTION_DEFAULT` | `default` | `default` / `sage` / `ck_int8` |
-| `VIDEO_VAE_DEFAULT` | `fp16` | `fp16` / `int8` |
-| `MAX_BATCH_SIZE` | `4` | 1 ジョブの `batch` の最大件数 |
-| `COMFY_INFERENCE_TIMEOUT_S` | `600`（R2V は `1800`） | 1 本あたりの生成の上限秒数 |
-| `COMFY_DISABLE_COMPILER` | `0` | ComfyUI のモデルコンパイラを無効にする |
-
-## 速度とコストの目安
-
-H100 での実測（ワーカーが温まった状態、768p・5 秒・8 ステップ・`attention: "ck_int8"`）:
-
-| モード | 処理時間 |
-| --- | ---: |
-| T2V | 約 66 秒 |
-| I2V | 約 75 秒 |
-| R2V（Turbo、参照画像 2 枚） | 約 72〜81 秒 |
-
-冷えた状態からの起動（ComfyUI の起動とモデルの読み込み）には、別に数分かかります。複数本を作るときは、ジョブを並列に投げずに 1 つのジョブの `batch` にまとめると、ワーカーが余分に起動しません。
-
-`steps` を 4 にすると時間は約 6 割になります。`attention` の `sage` / `ck_int8` は量子化 attention なので、画質と音声への影響は同じシードで比べてから使ってください。
-
-## ファイル構成
-
-```
-src/
-  handler.py       RunPod のエントリポイント。ComfyUI をサブプロセスで起動し、ジョブごとに投げる
-  config.py        環境変数ベースの設定
-  model_link.py    Model Cache のスナップショット → ComfyUI の models/ へシンボリックリンク
-  workflow.py      ワークフロー（API 形式）を Python の dict で組み立てる
-  comfy_client.py  ComfyUI の HTTP / WebSocket クライアント（/prompt, /history, /view）
-  validator.py     入力検証
-  image.py         キーフレーム・参照画像の取得
-  security.py      画像 URL の SSRF 対策
-  storage.py       S3 互換ストレージへのアップロード
-  watchdog.py      Pod で動かすとき（SERVE_MODE=api）の自己終了
-  errors.py        エラー型
-comfy_nodes/
-  attention_backend/        リクエストごとに attention の実装を切り替えるカスタムノード
-tools/
-  make_comfy_slim_fork.py   Model Cache 用の痩せフォークを作るスクリプト
-Dockerfile                  comfy-cli で ComfyUI を入れる。モデルは焼き込まない
-API.md                      リクエスト / レスポンスの仕様
+```json
+{
+  "prompt": "（今まで通り必須。何を入れてもよい）",
+  "long_segments": [
+    {"seconds": 8, "prompt": "最初の部分の文章"},
+    {"seconds": 8, "prompt": "次の部分の文章"}
+  ]
+}
 ```
 
-## ライセンス
+- 部分は2〜6個まで。1つの部分は2秒〜通常の上限秒数（窓口の設定次第、最大15秒）。全部の合計は45秒まで
+- 1つ目の部分だけ、今まで通り開始画像・終了画像が使えます（2つ目以降は前の部分の続きとして作るので画像は付きません）
+- LoRA（`loras` や窓口の固定LoRA）、解像度、ミュートなどは全部の部分に同じ設定がかかります
+- つなぎ目では、前の部分の最後の約1.6秒分（39フレーム）が次の部分の頭に引き継がれ、重なった分は結合時に切り取られます
+- 返ってくるのは結合済みの1本のMP4です。結果の `meta.long_chain` に部分の数と合計秒数が入ります
+- 時間は「部分の数×1回分」そのままかかります。速くはなりません
 
-- このリポジトリのコードは [GPL-3.0](LICENSE) です。`comfy_nodes/` のカスタムノードは ComfyUI（GPL-3.0）のモジュールを直接使っているため、リポジトリ全体を GPL-3.0 にしています。
-- モデルの重みは [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) に従います。このライセンスは米国・EU・英国・韓国でのデプロイを対象外としているので、エンドポイントのデータセンターからこれらの地域を外してください。商用利用などの条件は、利用前にライセンス本文を確認してください。
-- 8 ステップ蒸留 LoRA は [lightx2v](https://huggingface.co/lightx2v) によるもので、Comfy-Org が ComfyUI 形式に変換したものを使っています。利用条件は配布元を確認してください。
+### フレーム補間
 
-## 参考
+```json
+{"interpolate": true}
+```
 
-- ComfyUI の MiniMax H3 対応: https://blog.comfy.org/p/minimax-h3-day-0-support-in-comfyui
-- ComfyUI 公式チュートリアル: https://docs.comfy.org/tutorials/video/minimax/minimax-h3
-- モデル配布元: https://huggingface.co/Comfy-Org/MiniMax-H3
+- 24fps → 48fps になります（動画の長さは変わりません）。結果の `meta.fps` が48、`meta.interpolate` が `true` になります
+- 長尺チェーンと一緒にも使えます（結合した後にまとめて補間します）
+- 送らない、または `false` のときは今まで通り24fpsです
+
+### R2V窓口では両方とも無視されます
+
+R2Vの窓口に `long_segments` や `interpolate` を送ってもエラーにはならず、無視されて結果の `meta` に `long_segments_ignored` / `interpolate_ignored` と記録されます。
+
+## 運用する人がやること
+
+**今までと何も変わりません。** GitHubへの上げ方、窓口の作り方、環境変数はLoRA自在版と同じです。
+
+- ノード集（ComfyUI-MiniMaxH3-PrefixStream と ComfyUI-Frame-Interpolation）は、ワーカーが起動時に自分でダウンロードします（LoRAの自動取得と同じ仕組み）。窓口側の設定は不要です
+- もしダウンロードに失敗しても普通の生成は動きます。長尺・補間の生成だけが「ノード集が取れなかった」という分かりやすいエラーで失敗します。ワーカーのログに理由が出ます
+
+### 任意の環境変数（触らなくて大丈夫）
+
+| 名前 | 意味 | 初期値 |
+|---|---|---|
+| `LONG_CHAIN_MAX_SEGMENTS` | 部分の最大数 | 6 |
+| `LONG_CHAIN_MAX_TOTAL_SECONDS` | 合計秒数の上限 | 45 |
+| `LONG_CHAIN_CONTEXT_FRAMES` | 引き継ぐ長さ（フレーム数） | 39 |
+| `LONG_CHAIN_CACHE_MODE` | `native`（推奨方式）／`safe`（予備方式） | native |
+| `INTERPOLATE` | 補間の初期値（`1`で常にオン） | オフ |
+| `RIFE_CKPT_NAME` | 補間に使うファイル | rife49.pth |
+
+長尺でつなぎ目がうまくいかない（エラーになる）場合は、`LONG_CHAIN_CACHE_MODE=safe` に変えて窓口を作り直すと予備方式に切り替わります。
+
+## まだ実機で確認できていないこと
+
+- ComfyUI 0.36.0で、推奨方式（Native Masked AV）がそのまま動くか（予備方式 `safe` は用意済み）
+- Flex（6ステップ）でつなぎ目がきれいにつながるか。最初は約16秒（2部分）で1回だけ試すのがおすすめです
+- 補間ノード集が「cupy」という部品を前提にしている点（ワーカーの中に無いと補間だけ失敗する可能性があります）
+- 合計45秒の結合でメモリが足りるか
+
+## OBVPM最小構成（2026-12-27追加）
+
+今の長尺とは別の、区間ごとに作って悪い区間だけ作り直せる方式です。拡大仕上げはまだ入りません。
+
+### 専用窓口の設定
+
+OBVPMは今のFlex窓口やR2V窓口へ足さず、アカウント2に新しい窓口を作ります。環境変数はR2V窓口から全部コピーしたうえで、次を確認・追加します（値はチャットやスクリーンショットに出さない）。
+
+- `WORKER_MODE=r2v`
+- `SPEED_LORA=flex`（声を比べる時は `turbo`=8ステップ／`off`=20ステップも可。生成グラフも設定に合わせて切り替わります）
+- `OBVPM_ENABLED=1`
+- Cached modelはR2V用（`fkyyy/minimax-h3-comfy-r2v-slim`）。セリフ品質のためhybridへ差し替える場合は Cached model を `klassas/minimax-h3-obvpm-hybrid-slim` にし、環境変数 `HF_REPO=klassas/minimax-h3-obvpm-hybrid-slim` と `REF_UNET_NAME=minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors` を追加する（2026-12-30準備、turboでも日本語セリフが間違いだらけだったため）
+- GPUは48GB、リージョンは今のR2V窓口と同じ
+
+`OBVPM_ENABLED=1` の窓口では、起動時に comfyui-obvpm-timeline と Comfyui_Minimax_h3_latent_Upscaler（LBH-123-AIの元パック。Plus版は入れない）を取得し、長尺チェーン用のPrefixStreamは入れません（両方あるとOBVPMが境目処理を拒否するため）。全体拡大用の重み（`minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors`、約691MB）も起動時に Hugging Face（LBH-123-AI/Minimax_h3_latent_Upscaler）から取得します。取得に失敗しても通常生成は止まらず、拡大だけが分かりやすいエラーで止まります。今までの窓口は今まで通りです。
+
+### 送り方
+
+通常のR2V項目（`prompt`、`ref_images`、`loras`、解像度、`seconds`など）に `obvpm` を足します。参照画像は最大9枚で、正面顔などは毎区間付けます。参照動画・長尺チェーン・フレーム補間とは組み合わせません。
+
+```json
+{
+  "prompt": "<Picture 1> ...",
+  "ref_images": [{"base64": "..."}],
+  "seconds": 8,
+  "obvpm": {"action": "root", "project_id": "proj1", "take_id": "take1"}
+}
+```
+
+- `root`：区間1を作る
+- `extend`：`parent` に前区間の `video_url` と `mctx_url` を入れて続きを作る
+- `bridge`：`left` と `right` に前後の区間を入れて中間を作り直す
+- `assemble`：`sequence` に選んだ区間を順番に入れて1本に結合する（最大12区間）
+- `upscale`：`sequence` に選んだ区間を順番に入れて、全体を latent のまま拡大し、区間ごとの元の条件（`.cond`）で描き直して1本に仕上げる（最大12区間、1区間でも可）。各区間に `video_url`・`mctx_url`・`cond_url` の3つが要ります。任意で `target_megapixels`（既定2.0、480p→約1080p級）と `refine_amount`（既定0.2）
+
+生成結果には `video_url`・`mctx_url`・`cond_url` が返ります。3つは組で保存し、動画を再圧縮・編集すると境目データと合わなくなります。結合・拡大結果は `video_url` だけです。
+
+全体拡大は、各区間を作った時の条件そのもの（`.cond.safetensors`）で描き直す公式方式です。`.cond` を保存していない区間（拡大対応より前に作った区間）は拡大できません。後から作り直すことも公式にはできません。音声は元のまま保持され、描き直しは速度LoRAなし・10ステップです。
+
+境目の固定は39フレームです。区間の実長は、指定秒数に境目分を足してモデルの格子へ切り上げるため、指定より最大0.67秒長くなります。結果の `meta.obvpm.delivered_frames` が実際の区間フレーム数です。
+
+### まだ実機で確認できていないこと
+
+- OBVPM部品がRunPod窓口の中で起動し、区間1→延長1回の境目・顔・セリフ・LoRAがきれいに出るか
+- 中間差し替え（bridge）と結合（assemble）が実機で通るか
+- 最初の確認は区間1つ＋延長1回だけ。失敗したら追加で生成せず、ログを見て直します

@@ -125,6 +125,17 @@ OBVPM_MAX_VIDEO_BYTES = int(os.getenv(
     "OBVPM_MAX_VIDEO_BYTES", str(500 * 1024 * 1024)))
 OBVPM_MAX_MCTX_BYTES = int(os.getenv(
     "OBVPM_MAX_MCTX_BYTES", str(256 * 1024 * 1024)))
+# Whole-sequence latent upscale/refine (2026-12-30). Each take's
+# conditioning cache (.cond.safetensors, written beside the take
+# pair since the upscale action landed) is comparable to the
+# latents in size, dominated by the reference images' share.
+OBVPM_MAX_COND_BYTES = int(os.getenv(
+    "OBVPM_MAX_COND_BYTES", str(256 * 1024 * 1024)))
+# Default upscale target in megapixels (the official workflow's
+# preset): 480p (960x544, 0.52 MP) -> ~2 MP is a ~2x linear
+# upscale, the factor the latent upscaler was trained at.
+OBVPM_UPSCALE_MEGAPIXELS = float(os.getenv(
+    "OBVPM_UPSCALE_MEGAPIXELS", "2.0"))
 
 MAX_REF_IMAGES = 9          # MiniMaxH3ReferenceToVideo's ref_images max
 MAX_REF_VIDEOS = 3          # MiniMaxH3ReferenceToVideo's ref_videos max

@@ -1021,8 +1021,26 @@ OBVPM_PIN_SPEC_NODE = "H3MCtxPinSpec"
 OBVPM_APPLY_PINS_NODE = "H3MCtxApplyPins"
 OBVPM_SAVE_NODE = "H3TrimAndSaveVideoWithMCtx"
 OBVPM_ASSEMBLE_NODE = "H3Assemble"
+OBVPM_JOINT_LATENT_NODE = "H3JointLatent"
+OBVPM_JOINT_CONDITIONING_NODE = "H3JointConditioning"
+OBVPM_JOINT_AUDIO_MASK_NODE = "H3JointAudioMask"
+OBVPM_CONTEXT_WINDOWS_NODE = "H3ContextWindows"
+OBVPM_JOINT_RENDER_NODE = "H3JointRender"
+OBVPM_LATENT_UPSCALER_NODE = "MinimaxH3LatentUpscaler3D"
+OBVPM_LATENT_UPSCALER_NAME = (
+    "minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors")
 OBVPM_OUTPUT_NODE_ID = "obvpm_save"
 OBVPM_ASSEMBLE_OUTPUT_NODE_ID = "obvpm_assemble"
+OBVPM_UPSCALE_OUTPUT_NODE_ID = "obvpm_upscale_render"
+# Official refine engine preset ("vanilla 10 steps refine"):
+# no speed LoRA, res_multistep/simple, denoise 0.2 is the pack
+# docs' working value (0.2 starts at ~75% noise under H3's
+# timestep shift 12). Context windows 5 s / 1.3 s overlap are
+# the official workflow's widgets.
+OBVPM_REFINE_STEPS = 10
+OBVPM_REFINE_DENOISE = 0.2
+OBVPM_REFINE_WINDOW_SECONDS = 5.0
+OBVPM_REFINE_OVERLAP_SECONDS = 1.3
 
 
 def obvpm_raw_frames(seconds: float, pin_count: int,
@@ -1232,10 +1250,15 @@ def build_obvpm_workflow(
         "base_folder": base_folder,
         "filename_prefix": filename_prefix,
         "crf": 19,
-        # Minimal mode has no upscale/refine, so the conditioning
-        # cache (.cond) is not stored; it can be enabled later
-        # without changing the take pair format.
-        "save_conditioning": False,
+        # Store the conditioning cache (.cond.safetensors) beside
+        # the take pair: the whole-sequence upscale/refine
+        # samples each clip again under the exact conditioning
+        # it was generated with, and the pack refuses a clip
+        # without one — it cannot be rebuilt afterwards. The
+        # conditioning wired here is Apply Pins' output, exactly
+        # as the official workflow wires it.
+        "save_conditioning": True,
+        "conditioning": ["apply_pins", 0],
         "pins": ["apply_pins", 2],
         "metadata": metadata_json,
     }
@@ -1272,3 +1295,151 @@ def build_obvpm_assemble_workflow(
             },
         }
     }
+
+
+def build_obvpm_upscale_workflow(
+    clip_paths: list[str],
+    seed: int,
+    filename_prefix: str,
+    base_folder: str = "obvpm",
+    target_megapixels: float = 2.0,
+    refine_amount: float = OBVPM_REFINE_DENOISE,
+    refine_steps: int = OBVPM_REFINE_STEPS,
+    unet_name: str = REF_UNET_NAME,
+    attention: str | None = None,
+) -> dict:
+    """Whole-sequence latent upscale + joint refine graph.
+
+    Reproduces the official workflow's upscale branch
+    (h3_obvpm_timeline_r2v_v0.1.4-007A): Join Latents lays the
+    selected takes onto one joint AV latent, the video stream
+    is latent-upscaled (temporal chunking ON — the pack refuses
+    the run without it), the audio stream is held exact by the
+    Joint Audio Mask (audio_denoise 0, so the soundtrack comes
+    out as generated), and the joint is refined in overlapping
+    context windows under each clip's own saved conditioning
+    (H3 Joint Conditioning reads each take's .cond beside its
+    MP4; a take without one is refused by name). Joint Render
+    decodes the refined joint into one finished MP4.
+
+    The refine model is the plain checkpoint — no Flex/Turbo
+    speed LoRA and no per-request dynamic LoRAs, matching the
+    official "vanilla 10 steps refine" engine preset. The video
+    VAE is fp16 (the official upscale branch loads fp16 for
+    final quality even when generation used int8).
+
+    `clip_paths` are output-relative MP4 paths with .mctx and
+    .cond sidecars beside them (the handler downloads each
+    triplet into ComfyUI's output folder first).
+    """
+    nodes = _shared_loaders(unet_name, "fp16")
+    # The text encoder is not needed: conditioning comes from
+    # the takes' .cond files. Drop the CLIP loader so ComfyUI
+    # does not load 15 GB of encoder for nothing.
+    del nodes["clip_loader"]
+    model_ref = ["unet_loader", 0]
+    if attention:
+        nodes["attention"] = {
+            "class_type": "AttentionBackendOverride",
+            "inputs": {"model": model_ref, "backend": attention},
+        }
+        model_ref = ["attention", 0]
+    nodes["context_windows"] = {
+        "class_type": OBVPM_CONTEXT_WINDOWS_NODE,
+        "inputs": {
+            "model": model_ref,
+            "window_seconds": OBVPM_REFINE_WINDOW_SECONDS,
+            "overlap_seconds": OBVPM_REFINE_OVERLAP_SECONDS,
+        },
+    }
+    model_ref = ["context_windows", 0]
+
+    nodes["joint"] = {
+        "class_type": OBVPM_JOINT_LATENT_NODE,
+        "inputs": {"sequence": "\n".join(clip_paths)},
+    }
+    nodes["joint_conditioning"] = {
+        "class_type": OBVPM_JOINT_CONDITIONING_NODE,
+        "inputs": {"layout": ["joint", 1]},
+    }
+    nodes["separate_av"] = {
+        "class_type": "LTXVSeparateAVLatent",
+        "inputs": {"av_latent": ["joint", 0]},
+    }
+    nodes["latent_upscaler"] = {
+        "class_type": OBVPM_LATENT_UPSCALER_NODE,
+        "inputs": {
+            "latent": ["separate_av", 0],
+            "model_name": OBVPM_LATENT_UPSCALER_NAME,
+            "mode": "megapixels",
+            "mode.megapixels": target_megapixels,
+            "align": 32,
+            "enable_temporal_chunking": True,
+            "force_unload": True,
+            "device": "cuda",
+            "precision": "fp16",
+        },
+    }
+    nodes["concat_av"] = {
+        "class_type": "LTXVConcatAVLatent",
+        "inputs": {
+            "video_latent": ["latent_upscaler", 0],
+            "audio_latent": ["separate_av", 1],
+        },
+    }
+    nodes["joint_audio_mask"] = {
+        "class_type": OBVPM_JOINT_AUDIO_MASK_NODE,
+        "inputs": {
+            "latent": ["concat_av", 0],
+            "audio_denoise": 0.0,
+        },
+    }
+    nodes["noise"] = {"class_type": "RandomNoise",
+                      "inputs": {"noise_seed": seed}}
+    nodes["sampler_select"] = {
+        "class_type": "KSamplerSelect",
+        "inputs": {"sampler_name": "res_multistep"},
+    }
+    nodes["scheduler"] = {
+        "class_type": "BasicScheduler",
+        "inputs": {
+            "model": model_ref,
+            "scheduler": "simple",
+            "steps": refine_steps,
+            "denoise": refine_amount,
+        },
+    }
+    nodes["guider"] = {
+        "class_type": "BasicGuider",
+        "inputs": {"model": model_ref,
+                   "conditioning": ["joint_conditioning", 0]},
+    }
+    nodes["sampler"] = {
+        "class_type": "SamplerCustomAdvanced",
+        "inputs": {
+            "noise": ["noise", 0],
+            "guider": ["guider", 0],
+            "sampler": ["sampler_select", 0],
+            "sigmas": ["scheduler", 0],
+            "latent_image": ["joint_audio_mask", 0],
+        },
+    }
+    nodes[OBVPM_UPSCALE_OUTPUT_NODE_ID] = {
+        "class_type": OBVPM_JOINT_RENDER_NODE,
+        "inputs": {
+            "samples": ["sampler", 0],
+            "vae": ["vae_loader_video", 0],
+            "audio_vae": ["vae_loader_audio", 0],
+            "conditioning": ["joint_conditioning", 0],
+            # Render the source soundtrack: the audio mask held
+            # it exact, and the official graph wires the joint's
+            # audio stream here as well.
+            "source_audio": ["separate_av", 1],
+            "layout": ["joint", 1],
+            "base_folder": base_folder,
+            "filename_prefix": filename_prefix,
+            "crf": 19,
+            "window_seconds": OBVPM_REFINE_WINDOW_SECONDS,
+        },
+    }
+    return nodes

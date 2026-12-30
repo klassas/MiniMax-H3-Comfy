@@ -23,6 +23,12 @@ the node signatures src/workflow.py builds against cannot drift:
       takes. Installed INSTEAD of PrefixStream on an OBVPM endpoint:
       OBVPM refuses a session where another pack has patched H3's
       PackedLayout, which PrefixStream does.
+  Comfyui_Minimax_h3_latent_Upscaler (LBH-123-AI, original pack —
+      NOT the Plus fork, which registers the same node id with
+      different widgets and no temporal chunking)
+      MinimaxH3LatentUpscaler3D — the latent upscaler half of the
+      OBVPM whole-sequence upscale/refine. Its weights file is
+      fetched separately at boot (storage.download_latent_upscaler).
 
 A failed fetch never blocks boot: plain T2V/I2V/R2V jobs do not
 need the packs. ensure_node_packs() returns a per-pack status the
@@ -43,6 +49,7 @@ logger = logging.getLogger("minimax-h3-comfy")
 PACK_PREFIX_STREAM = "ComfyUI-MiniMaxH3-PrefixStream"
 PACK_FRAME_INTERPOLATION = "ComfyUI-Frame-Interpolation"
 PACK_OBVPM_TIMELINE = "comfyui-obvpm-timeline"
+PACK_LATENT_UPSCALER = "Comfyui_Minimax_h3_latent_Upscaler"
 
 # name -> (pinned codeload zip URL, marker file proving the install)
 _PACKS = {
@@ -59,6 +66,12 @@ _PACKS = {
     PACK_OBVPM_TIMELINE: (
         "https://codeload.github.com/chanon/comfyui-obvpm-timeline"
         "/zip/068a97b4786daef8d67277fe323297fb86d54a3f",
+        "__init__.py",
+    ),
+    PACK_LATENT_UPSCALER: (
+        "https://codeload.github.com/LBH-123-AI/"
+        "Comfyui_Minimax_h3_latent_Upscaler"
+        "/zip/f34cadb19f10fee7e36091b690cac39b4eb40573",
         "__init__.py",
     ),
 }
@@ -141,6 +154,8 @@ def ensure_node_packs(custom_nodes_dir: str,
         return {
             PACK_OBVPM_TIMELINE: _install_pack(
                 PACK_OBVPM_TIMELINE, custom_nodes_dir),
+            PACK_LATENT_UPSCALER: _install_pack(
+                PACK_LATENT_UPSCALER, custom_nodes_dir),
             PACK_PREFIX_STREAM: False,
             PACK_FRAME_INTERPOLATION: pack_available(
                 custom_nodes_dir, PACK_FRAME_INTERPOLATION),

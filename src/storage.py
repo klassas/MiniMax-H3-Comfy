@@ -322,6 +322,38 @@ def download_speed_lora(dest_dir: str) -> str | None:
     return _download_lora_from_url(_FLEX_LORA_URLS[config.WORKER_MODE], dest_dir)
 
 
+# Latent upscaler weights for the OBVPM whole-sequence
+# upscale/refine (LBH-123-AI, Apache-2.0, ~691 MB fp16). Not in
+# the Model Cache snapshot; fetched at boot on OBVPM endpoints
+# into ComfyUI's models/latent_upscale_models, the folder the
+# MinimaxH3LatentUpscaler3D node lists.
+LATENT_UPSCALER_NAME = (
+    "minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors")
+_LATENT_UPSCALER_URL = (
+    "https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler"
+    "/resolve/main/minimax_h3_latent_upscaler_3d_conv_v1/"
+    + LATENT_UPSCALER_NAME)
+
+
+def download_latent_upscaler(dest_dir: str) -> str | None:
+    """Fetch the latent upscaler weights into dest_dir when this
+    is an OBVPM endpoint. Returns the local filename, or None
+    when not applicable OR the fetch failed: unlike the speed
+    LoRA, a missing upscaler must not block boot — plain OBVPM
+    generation does not need it, and the upscale action checks
+    for the file and fails with a clear error instead."""
+    if not config.OBVPM_ENABLED:
+        return None
+    try:
+        return _download_lora_from_url(_LATENT_UPSCALER_URL, dest_dir)
+    except Exception as e:
+        logger.warning(
+            "Latent upscaler weights could not be fetched (%s); "
+            "the OBVPM upscale action will fail until a restart "
+            "fetches them.", e)
+        return None
+
+
 def _dyn_lora_basename(entry: dict) -> str:
     """Local filename a dynamic-LoRA entry caches under — the same
     basename rule the fetch helpers below apply (URL path wins when
